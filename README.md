@@ -61,7 +61,7 @@ if (isKanonReadError(did)) console.log(did.error); // invalidDid | notFound | in
 
 Reads return the object or `{ error, message }`. Writes throw `KanonV2Error` whose `code` is the contract custom error in camelCase (`notOrgMember`, `grantNotApproved`, ...) or a client code (`issuerMismatch`, `governedSchema`, `vdrInactive`, `chainIdMismatch`, `rpcUnavailable`, `nonceConflict`). `nonceConflict` means another process wrote with the same key at the same time, and the write is safe to retry. Writes from one key are serialized inside the process.
 
-Every call tries `rpcUrls` in order. A url that had a network error, or whose head is more than 30 s old, goes to the back for 30 s. A read given a head from `getLatestBlock` (the VER-001 and VER-002 reads take one) runs at that block on the url that served it, with no failover. `rpcUrls` must be `https`, or `http` to a loopback host unless `allowInsecureRpc`, and errors show only scheme, host and port of a url.
+Every call tries `rpcUrls` in order. A url that had a network error, or whose head is more than 30 s old, goes to the back for 30 s. A view call the node answers with a JSON-RPC error that is not a revert counts as a network error, and with a single url it is retried once. A read given a head from `getLatestBlock` (the VER-001 and VER-002 reads take one) runs at that block on the url that served it, with no failover. `rpcUrls` must be `https`, or `http` to a loopback host unless `allowInsecureRpc`, and errors show only scheme, host and port of a url.
 
 `transferAdmin` only offers the admin role. The new admin calls `acceptAdmin`, and the old one can withdraw with `cancelAdminTransfer`.
 
