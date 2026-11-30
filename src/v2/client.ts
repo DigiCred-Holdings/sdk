@@ -193,7 +193,7 @@ export interface SchemaResolution {
 export interface CredDefAuthorization {
   credDef: KanonStatus;
   issuerOrg: KanonStatus;
-  /** Issuer org DID status. `authorized` needs it APPROVED or ARCHIVED. */
+  /** Issuer org DID status. `authorized` needs it APPROVED, SUSPENDED or ARCHIVED. */
   did: KanonStatus;
   schema: KanonStatus;
   /** Gates only new cred defs, so it is reported but not part of `authorized`. */

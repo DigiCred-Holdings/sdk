@@ -300,11 +300,11 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     expect(isKanonReadError(missing) && missing.error).toBe("notFound");
   });
 
-  it("puts the issuer DID in authorization and needs it APPROVED to register a cred def", async () => {
+  it("puts the issuer DID in authorization, keeps it authorized while SUSPENDED and needs it APPROVED to register a cred def", async () => {
     await govern(g, [setDidStatusCall(g, orgA, STATUS.SUSPENDED)], `Suspend DID ${orgA}`);
     const auth = ok(await reader.getCredDefAuthorization(credDefA));
     expect(auth.did).toBe("SUSPENDED");
-    expect(auth.authorized).toBe(false);
+    expect(auth.authorized).toBe(true);
     const adminA = await clientFor(wallets.adminA);
     const schemaId = ok(await reader.getCredentialDefinition(credDefA)).credentialDefinition.schemaId;
     await expectCode(
@@ -389,10 +389,10 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     expect((await memberB.insertRevocationLeaves(credDef, [21n])).firstIndex).toBe(0);
   });
 
-  it("flips authorization when governance suspends the issuer, and the issuer can still revoke", async () => {
+  it("keeps past credentials authorized when governance suspends the issuer, which can still revoke but not issue", async () => {
     await govern(g, [setOrgStatusCall(g, orgB, STATUS.SUSPENDED)], `Suspend ${orgB}`);
     const auth = ok(await reader.getCredDefAuthorization(credDefB));
-    expect(auth.authorized).toBe(false);
+    expect(auth.authorized).toBe(true);
     expect(auth.issuerOrg).toBe("SUSPENDED");
     expect(auth.vdrActive).toBe(true);
 
