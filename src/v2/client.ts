@@ -315,6 +315,20 @@ function isNetworkError(e: unknown): boolean {
   return e instanceof TypeError && /fetch/i.test(e.message);
 }
 
+/** An eth_call the node answered with a JSON-RPC error that is not a revert (CALL_EXCEPTION with no revert data). */
+function isNodeCallError(e: unknown): boolean {
+  const o = e as { code?: unknown; action?: unknown; data?: unknown; info?: { error?: { message?: unknown } } } | null;
+  if (o?.code !== "CALL_EXCEPTION" || o.action !== "call" || o.data != null || findRevertData(e) !== undefined) return false;
+  const node = o.info?.error;
+  return node != null && !/revert/i.test(typeof node.message === "string" ? node.message : "");
+}
+
+function rpcFailureMessage(e: unknown): string {
+  const message = e instanceof Error ? e.message : String(e);
+  const node = (e as { info?: { error?: { message?: unknown } } } | null)?.info?.error?.message;
+  return typeof node === "string" ? `${message} (node said: ${node})` : message;
+}
+
 const NONCE_CODES = new Set(["NONCE_EXPIRED", "REPLACEMENT_UNDERPRICED"]);
 const NONCE_MESSAGES = /nonce too low|nonce has already been used|replacement (transaction|fee) (underpriced|too low)|replacement-underpriced/i;
 
@@ -522,20 +536,26 @@ class RpcPool {
   async run<T>(fn: (provider: JsonRpcProvider) => Promise<T>, at?: ReadAt): Promise<T> {
     const pinned = typeof at === "object" ? at.endpoint : undefined;
     if (pinned !== undefined) return this.runOn(pinned, fn);
+    const order = this.order();
+    const tries = order.length === 1 ? 2 : 1;
     let last: unknown;
-    for (const i of this.order()) {
-      try {
-        await this.verify(i);
-        const out = await fn(this.providers[i]);
-        this.downUntil[i] = 0;
-        return out;
-      } catch (e) {
-        if (!isNetworkError(e)) throw e;
-        this.markDown(i);
-        last = e;
+    for (const i of order) {
+      for (let attempt = 1; attempt <= tries; attempt++) {
+        try {
+          await this.verify(i);
+          const out = await fn(this.providers[i]);
+          this.downUntil[i] = 0;
+          return out;
+        } catch (e) {
+          const nodeError = isNodeCallError(e);
+          if (!nodeError && !isNetworkError(e)) throw e;
+          last = e;
+          if (!nodeError) break;
+        }
       }
+      this.markDown(i);
     }
-    throw new KanonV2Error("rpcUnavailable", `no rpc url answered: ${last instanceof Error ? last.message : String(last)}`);
+    throw new KanonV2Error("rpcUnavailable", `no rpc url answered: ${rpcFailureMessage(last)}`);
   }
 
   private async runOn<T>(i: number, fn: (provider: JsonRpcProvider) => Promise<T>): Promise<T> {
@@ -1098,7 +1118,9 @@ export class KanonV2Client {
       const hash = signed.hash ?? (await this.broadcast(signed.raw as string));
       const receipt = await this.waitForReceipt(hash, method);
       if (receipt.status !== 1) {
-        await this.pool.run((p) => p.call({ ...signed.request, blockTag: receipt.blockNumber }));
+        await this.pool.run((p) => p.call({ ...signed.request, blockTag: receipt.blockNumber })).catch((e: unknown) => {
+          if (!(e instanceof KanonV2Error && e.code === "rpcUnavailable")) throw e;
+        });
         throw new KanonV2Error("reverted", `${method} reverted in ${hash}`);
       }
       return receipt;

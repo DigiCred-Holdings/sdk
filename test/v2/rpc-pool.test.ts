@@ -45,6 +45,9 @@ class MockNode {
   ethCalls: { to: string; data: string; gas?: string; blockTag?: unknown }[] = [];
   rejectReusedNonce = true;
   stuckNonceCount = false;
+  callErrors: Record<string, unknown>[] = [];
+  replayError?: Record<string, unknown>;
+  receiptStatus = "0x1";
   private server?: Server;
 
   constructor(
@@ -149,7 +152,7 @@ class MockNode {
       contractAddress: null,
       logs: [],
       logsBloom: `0x${"00".repeat(256)}`,
-      status: "0x1",
+      status: this.receiptStatus,
       type: toQuantity(tx.type ?? 0),
     };
   }
@@ -164,12 +167,19 @@ class MockNode {
         return ok(toQuantity(this.blockNumber));
       case "eth_getBlockByNumber":
         return ok(this.block());
-      case "eth_call":
+      case "eth_call": {
+        const replay = (m.params[0] as { from?: string }).from !== undefined;
+        const callError = replay && this.replayError !== undefined ? this.replayError : this.callErrors.shift();
+        if (callError !== undefined) {
+          this.ethCalls.push(m.params[0] as { to: string; data: string });
+          return { jsonrpc: "2.0", id: m.id, error: callError };
+        }
         try {
           return ok(this.call({ ...(m.params[0] as { to: string; data: string; gas?: string }), blockTag: m.params[1] }));
         } catch (e) {
           return err((e as Error).message);
         }
+      }
       case "eth_getTransactionCount":
         return ok(toQuantity(this.stuckNonceCount ? 0 : this.sent.length));
       case "eth_estimateGas":
@@ -297,6 +307,71 @@ describe("RpcPool failover (F31)", () => {
     vi.spyOn(Date, "now").mockReturnValue(t + 31_000);
     await client.isVdrActive(VDR);
     expect(primary.hits).toBe(hits + 1);
+  });
+});
+
+describe("node errors on eth_call", () => {
+  const nodeError = { code: -32000, message: "Internal error" };
+  const resolverCalls = (n: MockNode): number => n.ethCalls.filter((c) => c.to.toLowerCase() === RESOLVER).length;
+  const proof = { proof: Array.from({ length: 8 }, () => "1"), root: 1n, nonce: 1n, revealDigest: 1n, presentationTag: 1n, tagSalt: 1n };
+
+  it("fails over to the next url when a view call gets a JSON-RPC error with no revert data", async () => {
+    const a = await node(0);
+    const b = await node(0);
+    const client = await connect([a.url, b.url]);
+    a.callErrors.push(nodeError);
+    expect(await client.isVdrActive(VDR)).toBe(true);
+    expect(resolverCalls(a)).toBe(1);
+    expect(resolverCalls(b)).toBe(1);
+  });
+
+  it("retries a single url once, then reports rpcUnavailable with the node's message", async () => {
+    const n = await node(0);
+    const client = await connect([n.url]);
+    n.callErrors.push(nodeError);
+    expect(await client.isVdrActive(VDR)).toBe(true);
+    expect(resolverCalls(n)).toBe(2);
+    n.callErrors.push(nodeError, nodeError);
+    await expect(client.isVdrActive(VDR)).rejects.toMatchObject({
+      code: "rpcUnavailable",
+      message: expect.stringContaining("node said: Internal error"),
+    });
+    expect(resolverCalls(n)).toBe(4);
+  });
+
+  it("never fails over a read pinned to a head", async () => {
+    const a = await node(0);
+    const b = await node(0);
+    const client = await connect([a.url, b.url]);
+    const head = await client.getLatestBlock();
+    expect(head.endpoint).toBe(0);
+    a.callErrors.push(nodeError);
+    await expect(client.verifyNonRevocation(CRED_DEF_ID, proof, head)).rejects.toBeDefined();
+    expect(b.ethCalls.length).toBe(0);
+  });
+
+  it("still reports a mined revert as reverted when the replay for its reason gets a node error", async () => {
+    const n = await node(0);
+    const client = await connect([n.url], Wallet.createRandom());
+    n.receiptStatus = "0x0";
+    n.replayError = nodeError;
+    await expect(client.revokeRevocationIndices(CRED_DEF_ID, [0])).rejects.toMatchObject({ code: "reverted" });
+    expect(n.sent.length).toBe(1);
+  });
+
+  it("keeps a real revert final, with or without revert data", async () => {
+    for (const revert of [
+      { code: 3, message: "execution reverted", data: "0x" },
+      { code: -32000, message: "Execution reverted" },
+    ]) {
+      const a = await node(0);
+      const b = await node(0);
+      const client = await connect([a.url, b.url]);
+      a.callErrors.push(revert);
+      await expect(client.isVdrActive(VDR)).rejects.toMatchObject({ code: "CALL_EXCEPTION" });
+      expect(resolverCalls(a)).toBe(1);
+      expect(b.ethCalls.length).toBe(0);
+    }
   });
 });
 
