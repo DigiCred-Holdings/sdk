@@ -212,7 +212,10 @@ async function connect(urls: string[], signer?: Wallet): Promise<KanonV2Client> 
 }
 
 const nowSeconds = (): number => Math.floor(Date.now() / 1000);
-const ageOf = async (c: KanonV2Client): Promise<number> => nowSeconds() - (await c.getLatestBlock()).timestamp;
+const ageOf = async (c: KanonV2Client): Promise<number> => {
+  const { timestamp } = await c.getLatestBlock();
+  return nowSeconds() - timestamp;
+};
 
 let poseidon: KanonPoseidon;
 
