@@ -1,7 +1,8 @@
-import { Interface, getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
+import { Interface, getBytes, hexlify, keccak256, toUtf8Bytes, toUtf8String } from "ethers";
 import { describe, expect, it } from "vitest";
 
 import {
+  type DidKeyInput,
   KANON_V2_ABIS,
   KanonConversionError,
   KanonV2Client,
@@ -192,6 +193,37 @@ describe("DID document", () => {
     expect(() =>
       buildChainDidDocument({ keys: [{ fragment: "bad frag", type: "Ed25519VerificationKey2020", publicKey: ed }] }),
     ).toThrow();
+  });
+
+  const jwkBytes = (publicKey: DidKeyInput["publicKey"]): string =>
+    toUtf8String(
+      buildChainDidDocument({ keys: [{ fragment: "key-1", type: "JsonWebKey2020", publicKey }] }).verificationMethods[0]
+        .publicKey,
+    );
+
+  it("refuses a JWK with private key members", () => {
+    const rfc8037 = { ...jwk, d: "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A" };
+    expect(() => jwkBytes(rfc8037)).toThrow(KanonConversionError);
+    expect(() => jwkBytes(rfc8037)).toThrow(/private key members d, rotate/);
+    expect(() => jwkBytes(JSON.stringify(rfc8037))).toThrow(KanonConversionError);
+    expect(() => jwkBytes({ kty: "oct", k: "c2VjcmV0" })).toThrow(/private key members k/);
+    expect(() => jwkBytes({ kty: "RSA", n: "n", e: "AQAB", p: "p", q: "q" })).toThrow(/private key members p, q/);
+  });
+
+  it("refuses a JWK that is not a public EC, OKP or RSA key", () => {
+    expect(() => jwkBytes({ kty: "oct" })).toThrow(/kty must be one of/);
+    expect(() => jwkBytes({ kty: "EC", crv: "P-256", x: "x" })).toThrow(/EC needs y/);
+    expect(() => jwkBytes({ kty: "OKP", crv: "Ed25519", x: "" })).toThrow(/OKP needs x/);
+    expect(() => jwkBytes("[]")).toThrow(/needs a JWK object/);
+    expect(() => jwkBytes("{not json")).toThrow(/not valid JSON/);
+  });
+
+  it("keeps only public JWK members, in the bytes ACA-Py writes", () => {
+    const withExtras = { kty: "EC", crv: "P-256", x: "AQ", y: "Ag", kid: "k1", use: "sig", ext: true, x5c: ["abc"] };
+    expect(jwkBytes(withExtras)).toBe('{"kty":"EC","crv":"P-256","x":"AQ","y":"Ag","kid":"k1","use":"sig"}');
+    expect(jwkBytes(jwk)).toBe(
+      '{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}',
+    );
   });
 });
 

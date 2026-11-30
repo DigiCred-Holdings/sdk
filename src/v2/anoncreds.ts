@@ -144,12 +144,49 @@ export interface DidDocumentInput {
   relationships?: DidRelationshipsInput;
 }
 
+const JWK_PRIVATE_MEMBERS = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"] as const;
+const JWK_PUBLIC_MEMBERS: Record<string, readonly string[]> = { EC: ["crv", "x", "y"], OKP: ["crv", "x"], RSA: ["n", "e"] };
+const JWK_OPTIONAL_MEMBERS = ["kid", "alg", "use", "key_ops"] as const;
+
+function parseJwk(key: DidKeyInput): unknown {
+  if (typeof key.publicKey !== "string") return key.publicKey;
+  try {
+    return JSON.parse(key.publicKey);
+  } catch {
+    throw new KanonConversionError(`JsonWebKey2020 ${key.fragment} is not valid JSON`);
+  }
+}
+
+// The DID document is public forever, so only public JWK members are written (CLIENT-SPEC.md, DID document).
+function publicJwk(key: DidKeyInput): Record<string, unknown> {
+  const jwk = parseJwk(key);
+  if (typeof jwk !== "object" || jwk === null || Array.isArray(jwk) || jwk instanceof Uint8Array) {
+    throw new KanonConversionError(`JsonWebKey2020 ${key.fragment} needs a JWK object`);
+  }
+  const members = jwk as Record<string, unknown>;
+  const leaked = JWK_PRIVATE_MEMBERS.filter((m) => m in members);
+  if (leaked.length > 0) {
+    throw new KanonConversionError(
+      `JsonWebKey2020 ${key.fragment} has private key members ${leaked.join(", ")}, rotate that key`,
+    );
+  }
+  const kty = members.kty;
+  if (typeof kty !== "string" || !Object.hasOwn(JWK_PUBLIC_MEMBERS, kty)) {
+    throw new KanonConversionError(`JsonWebKey2020 ${key.fragment} kty must be one of EC, OKP, RSA`);
+  }
+  const required = JWK_PUBLIC_MEMBERS[kty];
+  const missing = required.filter((m) => typeof members[m] !== "string" || members[m] === "");
+  if (missing.length > 0) {
+    throw new KanonConversionError(`JsonWebKey2020 ${key.fragment} ${kty} needs ${missing.join(", ")}`);
+  }
+  const allowed = new Set<string>(["kty", ...required, ...JWK_OPTIONAL_MEMBERS]);
+  return Object.fromEntries(Object.entries(members).filter(([name]) => allowed.has(name)));
+}
+
 function encodePublicKey(key: DidKeyInput): string {
   switch (key.type) {
-    case "JsonWebKey2020": {
-      const jwk = typeof key.publicKey === "string" ? JSON.parse(key.publicKey) : key.publicKey;
-      return hexlify(toUtf8Bytes(JSON.stringify(jwk)));
-    }
+    case "JsonWebKey2020":
+      return hexlify(toUtf8Bytes(JSON.stringify(publicJwk(key))));
     case "Multikey":
       if (typeof key.publicKey !== "string" || !key.publicKey.startsWith("z")) {
         throw new KanonConversionError(`Multikey ${key.fragment} needs a multibase string`);
