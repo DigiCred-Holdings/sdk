@@ -65,6 +65,8 @@ Every call tries `rpcUrls` in order. A url that had a network error, or whose he
 
 `transferAdmin` only offers the admin role. The new admin calls `acceptAdmin`, and the old one can withdraw with `cancelAdminTransfer`.
 
+`getOrgCapabilities(orgDid)` reads the org's `canRegisterDid`, `canCreateOwnSchemas` and `canIssue` flags, all false for an org that does not exist.
+
 DIDs start `PENDING` and VDR governance approves them (`setDidStatus`). There is no `deactivateDid`, only governance changes DID status. `registerDid` returns the status the DID landed in.
 
 ### Revocation (KNR-2)

@@ -203,6 +203,12 @@ export interface CredDefAuthorization {
   authorized: boolean;
 }
 
+export interface OrgCapabilities {
+  canRegisterDid: boolean;
+  canCreateOwnSchemas: boolean;
+  canIssue: boolean;
+}
+
 export interface CredDefAuthorizationWithVdr extends CredDefAuthorization {
   vdrActive: boolean;
 }
@@ -703,6 +709,25 @@ export class KanonV2Client {
               orgStatus: statusName(state[1] as bigint),
             },
           },
+        };
+      });
+    } catch (e) {
+      return toKanonReadError(e);
+    }
+  }
+
+  /** All false for an org that does not exist. */
+  async getOrgCapabilities(did: string): Promise<KanonReadResult<OrgCapabilities>> {
+    const parsed = parseDid(did);
+    if (parsed === null) return { error: "invalidDid", message: `not a did:kanon org DID: ${did}` };
+    try {
+      return await this.pool.run(async (p) => {
+        const orgs = await this.registry(parsed.vdr, "orgRegistry", p);
+        const caps = (await orgs.capabilitiesOf(uuidToBytes16(parsed.orgUuid))) as Result;
+        return {
+          canRegisterDid: Boolean(caps.canRegisterDid),
+          canCreateOwnSchemas: Boolean(caps.canCreateOwnSchemas),
+          canIssue: Boolean(caps.canIssue),
         };
       });
     } catch (e) {

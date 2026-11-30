@@ -26,6 +26,7 @@ const resolverIface = new Interface(KANON_V2_ABIS.resolverRegistry);
 const infoIface = new Interface(KANON_V2_ABIS.vdrInfo);
 const revocationIface = new Interface(KANON_V2_ABIS.revocationRegistry);
 const credDefIface = new Interface(KANON_V2_ABIS.credDefRegistry);
+const orgIface = new Interface(KANON_V2_ABIS.orgRegistry);
 const REGISTRY = `0x${"ab".repeat(20)}`;
 const SCHEMA_OWNER = "0x0123456789ab4def8123456789abcdef";
 const SCHEMA_UUID = "0x9b2f6c1e8d4a4f0ba1c23d4e5f60718a";
@@ -121,6 +122,10 @@ class MockNode {
       if (f?.name === "getCredDef") {
         const z16 = `0x${"00".repeat(16)}`;
         return credDefIface.encodeFunctionResult("getCredDef", [[f.args[0], SCHEMA_OWNER, SCHEMA_UUID, 1, z16, "t", "0x7b7d", keccak256("0x7b7d"), 1, 1]]);
+      }
+      const o = orgIface.parseTransaction({ data: tx.data });
+      if (o?.name === "capabilitiesOf") {
+        return orgIface.encodeFunctionResult("capabilitiesOf", [[true, false, String(o.args[0]) === SCHEMA_OWNER]]);
       }
     }
     if (to === REVOCATION) {
@@ -374,6 +379,23 @@ describe("reads pinned to a head (F5, CLIENT-SPEC VER-001 rule 2)", () => {
     expect(await client.getCredDefSchemaId(CRED_DEF_ID, head)).toBe(`did:kanon:${VDR}:org:01234567-89ab-4def-8123-456789abcdef/anoncreds/v0/SCHEMA/9b2f6c1e-8d4a-4f0b-a1c2-3d4e5f60718a`);
     expect(a.ethCalls.length).toBe(before);
     expect(b.ethCalls.find((c) => c.to.toLowerCase() === REGISTRY)?.blockTag).toBe(toQuantity(head.number));
+  });
+});
+
+describe("getOrgCapabilities", () => {
+  it("reads canIssue from the org registry of the DID's VDR", async () => {
+    const client = await connect([(await node(0)).url]);
+    const issuer = `did:kanon:${VDR}:org:01234567-89ab-4def-8123-456789abcdef`;
+    expect(await client.getOrgCapabilities(issuer)).toEqual({ canRegisterDid: true, canCreateOwnSchemas: false, canIssue: true });
+    expect(await client.getOrgCapabilities(`did:kanon:${VDR}:org:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`)).toMatchObject({ canIssue: false });
+  });
+
+  it("returns invalidDid for a non-org DID without a chain read", async () => {
+    const n = await node(0);
+    const client = await connect([n.url]);
+    const before = n.ethCalls.length;
+    expect(await client.getOrgCapabilities(CRED_DEF_ID)).toMatchObject({ error: "invalidDid" });
+    expect(n.ethCalls.length).toBe(before);
   });
 });
 
