@@ -190,6 +190,13 @@ export interface SchemaResolution {
   };
 }
 
+export interface GovernedSchemaEntry {
+  schemaId: string;
+  schema: AnonCredsSchema;
+  blockNumber: number;
+  txHash: string;
+}
+
 export interface CredDefAuthorization {
   credDef: KanonStatus;
   issuerOrg: KanonStatus;
@@ -793,6 +800,42 @@ export class KanonV2Client {
       });
     } catch (e) {
       return toKanonReadError(e);
+    }
+  }
+
+  /**
+   * One page of governed schemas registered in [fromBlock, toBlock] that are APPROVED at the latest block. This is the
+   * list VDR governance publishes for verifiers (GOV-017, VER-009), read from events and checked on chain (GOV-023).
+   */
+  async listGovernedSchemas(fromBlock: number, toBlock: number, vdr: string = this.config.vdr): Promise<GovernedSchemaEntry[]> {
+    try {
+      return await this.pool.run(async (p) => {
+        const { info } = await this.entry(vdr, p);
+        const [schemas, owner] = await Promise.all([
+          this.registry(vdr, "schemaRegistry", p),
+          new Contract(info, KANON_V2_ABIS.vdrInfo, p).governanceOrgId() as Promise<string>,
+        ]);
+        const logs = await schemas.queryFilter(schemas.filters.SchemaRegistered(owner), fromBlock, toBlock);
+        const entries = await Promise.all(
+          logs.map(async (log): Promise<GovernedSchemaEntry | null> => {
+            const parsed = schemas.interface.parseLog(log);
+            if (parsed === null) throw new KanonV2Error("internalError", "unparsable SchemaRegistered log");
+            if (schemaKindName(parsed.args.kind as bigint) !== "GOVERNED") return null;
+            const schemaUuid = String(parsed.args.schemaId);
+            const record = toChainSchema(await schemas.getSchema(owner, schemaUuid));
+            if (schemaKindName(record.kind) !== "GOVERNED" || statusName(record.status) !== "APPROVED") return null;
+            return {
+              schemaId: buildObjectId(orgDidFromBytes16(vdr, owner), "SCHEMA", bytes16ToUuid(schemaUuid)),
+              schema: schemaFromChain(vdr, record),
+              blockNumber: log.blockNumber,
+              txHash: log.transactionHash,
+            };
+          }),
+        );
+        return entries.filter((e): e is GovernedSchemaEntry => e !== null);
+      });
+    } catch (e) {
+      throw toKanonV2Error(e);
     }
   }
 

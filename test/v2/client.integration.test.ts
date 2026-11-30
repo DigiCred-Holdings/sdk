@@ -28,6 +28,7 @@ import {
   setDidStatusCall,
   setGrantCall,
   setOrgStatusCall,
+  setSchemaStatusCall,
   vdrGovernance,
 } from "./governance.ts";
 
@@ -387,6 +388,35 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     await expectCode(adminB.registerCredentialDefinition({ ...input, tag: "after-revoke" }), "grantNotApproved");
     const memberB = await clientFor(wallets.memberB);
     expect((await memberB.insertRevocationLeaves(credDef, [21n])).firstIndex).toBe(0);
+  });
+
+  it("lists the APPROVED governed schemas verifiers should use and drops a suspended one (GOV-017, VER-009)", async () => {
+    const latest = async (): Promise<number> => (await reader.getLatestBlock()).number;
+    const from = await latest();
+    const kept = uuidV4();
+    const dropped = uuidV4();
+    await govern(
+      g,
+      [
+        registerGovernedSchemaCall(g, kept, "state-id", "1.0", ["name"]),
+        registerGovernedSchemaCall(g, dropped, "state-old", "1.0", ["name"]),
+      ],
+      `Governed schemas ${kept} ${dropped}`,
+    );
+    const owner = buildOrgDid(vdr, g.governanceOrgUuid);
+    const page = async (fromBlock: number): Promise<string[]> =>
+      (await reader.listGovernedSchemas(fromBlock, await latest())).map((e) => e.schemaId);
+    expect(await page(from)).toEqual([buildObjectId(owner, "SCHEMA", kept), buildObjectId(owner, "SCHEMA", dropped)]);
+
+    await govern(g, [setSchemaStatusCall(g, g.governanceOrgUuid, dropped, STATUS.SUSPENDED)], `Suspend schema ${dropped}`);
+    const list = await reader.listGovernedSchemas(from, await latest());
+    expect(list).toEqual([
+      { schemaId: buildObjectId(owner, "SCHEMA", kept), schema: { issuerId: owner, name: "state-id", version: "1.0", attrNames: ["name"] }, blockNumber: expect.any(Number), txHash: expect.any(String) },
+    ]);
+    const all = await page(0);
+    expect(all).toContain(governedSchema);
+    expect(all).not.toContain(buildObjectId(owner, "SCHEMA", dropped));
+    expect(all.every((id) => id.startsWith(`${owner}/`))).toBe(true);
   });
 
   it("keeps past credentials authorized when governance suspends the issuer, which can still revoke but not issue", async () => {

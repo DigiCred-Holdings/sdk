@@ -26,6 +26,7 @@ export const ORG_IFACE = new Interface([
 export const SCHEMA_IFACE = new Interface([
   "function registerGovernedSchema(bytes16 schemaId, string name, string version, string[] attrNames)",
   "function setGrant(bytes16 ownerOrgId, bytes16 schemaId, bytes16 granteeOrgId, uint8 to)",
+  "function setSchemaStatus(bytes16 ownerOrgId, bytes16 schemaId, uint8 to)",
 ]);
 
 export const DID_IFACE = new Interface([
@@ -189,6 +190,13 @@ export function setGrantCall(
   return {
     target: g.schemaRegistry,
     data: SCHEMA_IFACE.encodeFunctionData("setGrant", [b16(ownerOrgUuid), b16(schemaUuid), b16(granteeOrgUuid), status]),
+  };
+}
+
+export function setSchemaStatusCall(g: VdrGovernance, ownerOrgUuid: string, schemaUuid: string, status: number): GovernanceCall {
+  return {
+    target: g.schemaRegistry,
+    data: SCHEMA_IFACE.encodeFunctionData("setSchemaStatus", [b16(ownerOrgUuid), b16(schemaUuid), status]),
   };
 }
 
