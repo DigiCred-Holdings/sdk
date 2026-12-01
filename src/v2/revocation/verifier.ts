@@ -55,9 +55,10 @@ export interface KanonVerifierReader {
   verifyNonRevocation(credDefId: string, proof: NonRevocationProofInput, at?: ReadAt): Promise<VerifyResultName>;
 }
 
+/** `ver001`: VER-001 failed at the newer block a stale retry moved to (VER-004, one decision block). */
 export type Ver002Result =
   | { ok: true; checked: string[] }
-  | { ok: false; reason: Ver002Reason; credDefId: string; message: string };
+  | { ok: false; reason: Ver002Reason | "ver001"; credDefId: string; message: string };
 
 export interface Ver002Options {
   maxHeadLagSeconds?: number;
@@ -66,6 +67,11 @@ export interface Ver002Options {
   staleRetryMs?: number;
   /** The VER-001 head. Every read runs at it. Without one, VER-002 reads the latest block itself. */
   head?: BlockHead;
+  /**
+   * VER-001 failures at `head`, empty when it passes. The stale retry calls it at the newer block it moved to, so
+   * both checks decide at one block on one rpc url. With `head` and without this there is no retry.
+   */
+  authorizeAt?: (head: BlockHead) => Promise<string[]>;
 }
 
 /** Why `head` is too old to verify against, or undefined when it is fresh enough. */
@@ -80,7 +86,7 @@ export function headLagFailure(
 
 class Ver002Failure extends Error {
   constructor(
-    readonly reason: Ver002Reason,
+    readonly reason: Ver002Reason | "ver001",
     readonly credDefId: string,
     message: string,
   ) {
@@ -88,7 +94,7 @@ class Ver002Failure extends Error {
   }
 }
 
-function fail(reason: Ver002Reason, credDefId: string, message: string): never {
+function fail(reason: Ver002Reason | "ver001", credDefId: string, message: string): never {
   throw new Ver002Failure(reason, credDefId, message);
 }
 
@@ -266,14 +272,26 @@ export async function verifyNonRevocationPresentation(
     let stale = await staleAt(current);
     // The holder may have synced on a node a few blocks ahead of ours, after an insert ours has not seen yet. The
     // contract still decides at a real, fresh and newer block, so this cannot widen the revoke window.
-    const deadline = Date.now() + (options.staleRetryMs ?? STALE_RETRY_MS);
+    const { authorizeAt } = options;
+    const retryMs = options.head !== undefined && authorizeAt === undefined ? 0 : (options.staleRetryMs ?? STALE_RETRY_MS);
+    const deadline = Date.now() + retryMs;
     while (stale !== null && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, Math.min(STALE_RETRY_POLL_MS, Math.max(0, deadline - Date.now()))));
       const next = await readHead();
       if (next.number <= current.number) continue;
       requireFresh(next);
+      const retried = stale;
       current = next;
       stale = await staleAt(current);
+      if (stale === null && authorizeAt !== undefined) {
+        let failures: string[];
+        try {
+          failures = await authorizeAt(current);
+        } catch (e) {
+          failures = [e instanceof Error ? e.message : String(e)];
+        }
+        if (failures.length > 0) fail("ver001", retried, `VER-001 failed at block ${current.number}: ${failures.join("; ")}`);
+      }
     }
     if (stale !== null) fail("kanon_rev_stale", stale, "the proof root is no longer accepted");
     return { ok: true, checked: checks.map((c) => c.credDefId) };

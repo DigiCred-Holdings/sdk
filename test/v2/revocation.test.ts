@@ -24,6 +24,7 @@ import {
   type RevocationChunk,
   SnarkjsKanonProver,
   assertCircuitMatchesVerifier,
+  type Ver002Options,
   type VerifyResultName,
   attributeFelts,
   attributeSlots,
@@ -518,10 +519,68 @@ describe("VER-002 reason mapping", () => {
     }
   }
 
-  async function lagging(reader: LaggingReader, staleRetryMs = 2_000): Promise<Awaited<ReturnType<typeof verifyNonRevocationPresentation>>> {
+  async function lagging(
+    reader: LaggingReader,
+    staleRetryMs = 2_000,
+    options: Ver002Options = {},
+  ): Promise<Awaited<ReturnType<typeof verifyNonRevocationPresentation>>> {
     const { proofRequest, presentation } = presentationFor(wire.encoded);
-    return verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW, staleRetryMs });
+    return verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW, staleRetryMs, ...options });
   }
+
+  describe("VER-004: a stale retry with a VER-001 head re-runs VER-001 at the newer block", () => {
+    const ver001Head: BlockHead = { number: 100, timestamp: 1_000, endpoint: 0 };
+    const newer: BlockHead = { number: 101, timestamp: 1_005, endpoint: 1 };
+    const rootAtNewer = (): LaggingReader => new LaggingReader([newer], { 100: "ROOT_NOT_ACCEPTED", 101: "OK" });
+
+    it("rejects when the issuer is no longer authorized at the block that accepts the root", async () => {
+      const reader = rootAtNewer();
+      const at: BlockHead[] = [];
+      const authorizeAt = async (h: BlockHead): Promise<string[]> => {
+        at.push(h);
+        return h.number === 100 ? [] : [`${CRED_DEF_ID}: not authorized (issuerOrg REVOKED)`];
+      };
+      expect(await lagging(reader, 2_000, { head: ver001Head, authorizeAt })).toMatchObject({
+        ok: false,
+        reason: "ver001",
+        credDefId: CRED_DEF_ID,
+        message: expect.stringContaining("block 101"),
+      });
+      expect(at).toEqual([newer]);
+      expect(reader.blockTags).toEqual([100, 101]);
+    });
+
+    it("rejects when VER-001 cannot be read at the newer block", async () => {
+      const authorizeAt = async (): Promise<string[]> => {
+        throw new KanonV2Error("rpcUnavailable", "down");
+      };
+      expect(await lagging(rootAtNewer(), 2_000, { head: ver001Head, authorizeAt })).toMatchObject({ ok: false, reason: "ver001" });
+    });
+
+    it("accepts when both checks pass at the newer block", async () => {
+      const at: BlockHead[] = [];
+      const authorizeAt = async (h: BlockHead): Promise<string[]> => {
+        at.push(h);
+        return [];
+      };
+      expect(await lagging(rootAtNewer(), 2_000, { head: ver001Head, authorizeAt })).toEqual({ ok: true, checked: [CRED_DEF_ID] });
+      expect(at).toEqual([newer]);
+    });
+
+    it("does not call it when the VER-001 head already decides, and does not retry without it", async () => {
+      let calls = 0;
+      const authorizeAt = async (): Promise<string[]> => {
+        calls++;
+        return ["unused"];
+      };
+      const atHead = new LaggingReader([newer], { 100: "OK" });
+      expect(await lagging(atHead, 2_000, { head: ver001Head, authorizeAt })).toEqual({ ok: true, checked: [CRED_DEF_ID] });
+      expect(calls).toBe(0);
+      const noCallback = rootAtNewer();
+      expect(await lagging(noCallback, 2_000, { head: ver001Head })).toMatchObject({ ok: false, reason: "kanon_rev_stale" });
+      expect(noCallback.blockTags).toEqual([100]);
+    });
+  });
 
   it("F7: ROOT_NOT_ACCEPTED at a lagging head is checked once more at the next head and passes there", async () => {
     const reader = new LaggingReader(
