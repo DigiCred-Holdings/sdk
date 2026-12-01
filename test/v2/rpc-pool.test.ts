@@ -310,6 +310,60 @@ describe("RpcPool failover (F31)", () => {
   });
 });
 
+describe("transient network errors on a single url", () => {
+  it("retries a dropped connection with backoff and then answers", async () => {
+    const n = await node(0);
+    const client = await connect([n.url]);
+    n.dropNext = 2;
+    const hits = n.hits;
+    expect(await client.isVdrActive(VDR)).toBe(true);
+    expect(n.hits).toBe(hits + 3);
+  });
+
+  it("gives up with rpcUnavailable after three tries", async () => {
+    const n = await node(0);
+    const client = await connect([n.url]);
+    n.dropNext = 1_000;
+    const hits = n.hits;
+    await expect(client.isVdrActive(VDR)).rejects.toMatchObject({ code: "rpcUnavailable" });
+    expect(n.hits).toBe(hits + 3);
+  });
+
+  it("never retries a revert", async () => {
+    const n = await node(0);
+    const client = await connect([n.url]);
+    n.callErrors.push({ code: 3, message: "execution reverted", data: "0x" });
+    const hits = n.hits;
+    await expect(client.isVdrActive(VDR)).rejects.toMatchObject({ code: "CALL_EXCEPTION" });
+    expect(n.hits).toBe(hits + 1);
+  });
+
+  it("never retries an http 4xx", async () => {
+    let hits = 0;
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c.toString()));
+      req.on("end", () => {
+        const { id, method } = JSON.parse(body) as { id: number; method: string };
+        if (method === "eth_chainId") {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: toQuantity(CHAIN_ID) }));
+          return;
+        }
+        hits++;
+        res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "forbidden" }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    try {
+      const client = await connect([`http://127.0.0.1:${(server.address() as AddressInfo).port}`]);
+      await expect(client.getLatestBlock()).rejects.toMatchObject({ code: "rpcUnavailable" });
+      expect(hits).toBe(1);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+});
+
 describe("node errors on eth_call", () => {
   const nodeError = { code: -32000, message: "Internal error" };
   const resolverCalls = (n: MockNode): number => n.ethCalls.filter((c) => c.to.toLowerCase() === RESOLVER).length;

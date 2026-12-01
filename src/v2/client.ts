@@ -106,6 +106,8 @@ export interface KanonV2Config {
 const DEFAULT_TX_TIMEOUT_MS = 120_000;
 const RECEIPT_POLL_MS = 500;
 const RPC_COOLDOWN_MS = 30_000;
+const RPC_NETWORK_TRIES = 3;
+const RPC_RETRY_BASE_MS = 200;
 const ALREADY_KNOWN = /already known|known transaction|already imported|already exists|alreadyknown/i;
 
 export interface VdrRegistries {
@@ -321,6 +323,11 @@ function isNetworkError(e: unknown): boolean {
   const code = (e as { code?: unknown } | null)?.code;
   if (typeof code === "string" && (NETWORK_CODES.has(code) || /^E[A-Z_]+$/.test(code))) return true;
   return e instanceof TypeError && /fetch/i.test(e.message);
+}
+
+function isHttpClientError(e: unknown): boolean {
+  const status = (e as { response?: { statusCode?: unknown } } | null)?.response?.statusCode;
+  return typeof status === "number" && status >= 400 && status < 500;
 }
 
 /** An eth_call the node answered with a JSON-RPC error that is not a revert (CALL_EXCEPTION with no revert data). */
@@ -540,6 +547,19 @@ class RpcPool {
     this.downUntil[i] = Date.now() + RPC_COOLDOWN_MS;
   }
 
+  /** A single-url pool has nowhere to fail over to, so it retries a transient network error on that url. */
+  private async attempt<T>(i: number, fn: (provider: JsonRpcProvider) => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.verify(i);
+        return await fn(this.providers[i]);
+      } catch (e) {
+        if (this.providers.length > 1 || attempt >= RPC_NETWORK_TRIES || !isNetworkError(e) || isHttpClientError(e)) throw e;
+        await new Promise((r) => setTimeout(r, RPC_RETRY_BASE_MS * 2 ** (attempt - 1)));
+      }
+    }
+  }
+
   /** A head with an `endpoint` pins the call to that url, with no failover (CLIENT-SPEC VER-001 rule 2). */
   async run<T>(fn: (provider: JsonRpcProvider) => Promise<T>, at?: ReadAt): Promise<T> {
     const pinned = typeof at === "object" ? at.endpoint : undefined;
@@ -550,8 +570,7 @@ class RpcPool {
     for (const i of order) {
       for (let attempt = 1; attempt <= tries; attempt++) {
         try {
-          await this.verify(i);
-          const out = await fn(this.providers[i]);
+          const out = await this.attempt(i, fn);
           this.downUntil[i] = 0;
           return out;
         } catch (e) {
@@ -570,8 +589,7 @@ class RpcPool {
     const provider = this.providers[i];
     if (provider === undefined) throw new KanonV2Error("invalidHead", `no rpc url ${i} in this client`);
     try {
-      await this.verify(i);
-      return await fn(provider);
+      return await this.attempt(i, fn);
     } catch (e) {
       if (!isNetworkError(e)) throw e;
       this.markDown(i);
@@ -585,8 +603,7 @@ class RpcPool {
     let last: unknown;
     for (const i of this.order()) {
       try {
-        await this.verify(i);
-        const head = { ...(await read(this.providers[i])), endpoint: i };
+        const head = { ...(await this.attempt(i, read)), endpoint: i };
         if (Math.floor(Date.now() / 1000) - head.timestamp <= maxLagSeconds) {
           this.downUntil[i] = 0;
           return head;
