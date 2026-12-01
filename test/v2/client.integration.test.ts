@@ -390,33 +390,48 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     expect((await memberB.insertRevocationLeaves(credDef, [21n])).firstIndex).toBe(0);
   });
 
-  it("lists the APPROVED governed schemas verifiers should use and drops a suspended one (GOV-017, VER-009)", async () => {
+  it("lists APPROVED and ARCHIVED governed schemas for verifiers and drops suspended and revoked ones (GOV-017, VER-009)", async () => {
     const latest = async (): Promise<number> => (await reader.getLatestBlock()).number;
     const from = await latest();
     const kept = uuidV4();
-    const dropped = uuidV4();
+    const archived = uuidV4();
+    const suspended = uuidV4();
+    const revoked = uuidV4();
     await govern(
       g,
       [
         registerGovernedSchemaCall(g, kept, "state-id", "1.0", ["name"]),
-        registerGovernedSchemaCall(g, dropped, "state-old", "1.0", ["name"]),
+        registerGovernedSchemaCall(g, archived, "state-id", "0.9", ["name"]),
+        registerGovernedSchemaCall(g, suspended, "state-old", "1.0", ["name"]),
+        registerGovernedSchemaCall(g, revoked, "state-bad", "1.0", ["name"]),
       ],
-      `Governed schemas ${kept} ${dropped}`,
+      `Governed schemas ${kept} ${archived} ${suspended} ${revoked}`,
     );
     const owner = buildOrgDid(vdr, g.governanceOrgUuid);
+    const id = (uuid: string): string => buildObjectId(owner, "SCHEMA", uuid);
     const page = async (fromBlock: number): Promise<string[]> =>
       (await reader.listGovernedSchemas(fromBlock, await latest())).map((e) => e.schemaId);
-    expect(await page(from)).toEqual([buildObjectId(owner, "SCHEMA", kept), buildObjectId(owner, "SCHEMA", dropped)]);
+    expect(await page(from)).toEqual([id(kept), id(archived), id(suspended), id(revoked)]);
 
-    await govern(g, [setSchemaStatusCall(g, g.governanceOrgUuid, dropped, STATUS.SUSPENDED)], `Suspend schema ${dropped}`);
+    await govern(
+      g,
+      [
+        setSchemaStatusCall(g, g.governanceOrgUuid, archived, STATUS.ARCHIVED),
+        setSchemaStatusCall(g, g.governanceOrgUuid, suspended, STATUS.SUSPENDED),
+        setSchemaStatusCall(g, g.governanceOrgUuid, revoked, STATUS.REVOKED),
+      ],
+      `Archive ${archived}, suspend ${suspended}, revoke ${revoked}`,
+    );
     const list = await reader.listGovernedSchemas(from, await latest());
     expect(list).toEqual([
-      { schemaId: buildObjectId(owner, "SCHEMA", kept), schema: { issuerId: owner, name: "state-id", version: "1.0", attrNames: ["name"] }, blockNumber: expect.any(Number), txHash: expect.any(String) },
+      { schemaId: id(kept), schema: { issuerId: owner, name: "state-id", version: "1.0", attrNames: ["name"] }, status: "APPROVED", blockNumber: expect.any(Number), txHash: expect.any(String) },
+      { schemaId: id(archived), schema: { issuerId: owner, name: "state-id", version: "0.9", attrNames: ["name"] }, status: "ARCHIVED", blockNumber: expect.any(Number), txHash: expect.any(String) },
     ]);
     const all = await page(0);
     expect(all).toContain(governedSchema);
-    expect(all).not.toContain(buildObjectId(owner, "SCHEMA", dropped));
-    expect(all.every((id) => id.startsWith(`${owner}/`))).toBe(true);
+    expect(all).not.toContain(id(suspended));
+    expect(all).not.toContain(id(revoked));
+    expect(all.every((schemaId) => schemaId.startsWith(`${owner}/`))).toBe(true);
   });
 
   it("keeps past credentials authorized when governance suspends the issuer, which can still revoke but not issue", async () => {

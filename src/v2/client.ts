@@ -193,6 +193,7 @@ export interface SchemaResolution {
 export interface GovernedSchemaEntry {
   schemaId: string;
   schema: AnonCredsSchema;
+  status: "APPROVED" | "ARCHIVED";
   blockNumber: number;
   txHash: string;
 }
@@ -804,8 +805,9 @@ export class KanonV2Client {
   }
 
   /**
-   * One page of governed schemas registered in [fromBlock, toBlock] that are APPROVED at the latest block. This is the
-   * list VDR governance publishes for verifiers (GOV-017, VER-009), read from events and checked on chain (GOV-023).
+   * One page of governed schemas registered in [fromBlock, toBlock] that are APPROVED or ARCHIVED at the latest block.
+   * This is the list VDR governance publishes for verifiers (GOV-017, VER-009), read from events and checked on chain
+   * (GOV-023). Verifiers accept both statuses (VER-001). Issuers pick only APPROVED ones for new cred defs.
    */
   async listGovernedSchemas(fromBlock: number, toBlock: number, vdr: string = this.config.vdr): Promise<GovernedSchemaEntry[]> {
     try {
@@ -823,10 +825,12 @@ export class KanonV2Client {
             if (schemaKindName(parsed.args.kind as bigint) !== "GOVERNED") return null;
             const schemaUuid = String(parsed.args.schemaId);
             const record = toChainSchema(await schemas.getSchema(owner, schemaUuid));
-            if (schemaKindName(record.kind) !== "GOVERNED" || statusName(record.status) !== "APPROVED") return null;
+            const status = statusName(record.status);
+            if (schemaKindName(record.kind) !== "GOVERNED" || (status !== "APPROVED" && status !== "ARCHIVED")) return null;
             return {
               schemaId: buildObjectId(orgDidFromBytes16(vdr, owner), "SCHEMA", bytes16ToUuid(schemaUuid)),
               schema: schemaFromChain(vdr, record),
+              status,
               blockNumber: log.blockNumber,
               txHash: log.transactionHash,
             };

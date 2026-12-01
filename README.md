@@ -67,7 +67,7 @@ Every call tries `rpcUrls` in order. A url that had a network error, or whose he
 
 `getOrgCapabilities(orgDid)` reads the org's `canRegisterDid`, `canCreateOwnSchemas` and `canIssue` flags, all false for an org that does not exist.
 
-`listGovernedSchemas(fromBlock, toBlock)` is the governed schema list VDR governance publishes for verifiers (GOV-017, VER-009). It pages `SchemaRegistered` events of the governance org, like `findLeafInserted`, and returns only the schemas that are `APPROVED` on chain now.
+`listGovernedSchemas(fromBlock, toBlock)` is the governed schema list VDR governance publishes for verifiers (GOV-017, VER-009). It pages `SchemaRegistered` events of the governance org, like `findLeafInserted`, and returns the schemas that are `APPROVED` or `ARCHIVED` on chain now, each with its `status`. Verifiers accept both, since an `ARCHIVED` schema stays trusted for credentials already issued (VER-001). Issuers pick only `APPROVED` ones for new cred defs, because the contract refuses a cred def on any other schema status.
 
 DIDs start `PENDING` and VDR governance approves them (`setDidStatus`). There is no `deactivateDid`, only governance changes DID status. `registerDid` returns the status the DID landed in.
 
