@@ -1,7 +1,7 @@
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { Interface, Transaction, Wallet, keccak256, toQuantity } from "ethers";
+import { Interface, Transaction, type TransactionRequest, type TransactionResponse, Wallet, keccak256, makeError, toQuantity } from "ethers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
@@ -41,6 +41,7 @@ interface RpcRequest {
 class MockNode {
   hits = 0;
   dropNext = 0;
+  dropSendReply = false;
   sent: Transaction[] = [];
   ethCalls: { to: string; data: string; gas?: string; blockTag?: unknown }[] = [];
   rejectReusedNonce = true;
@@ -72,6 +73,10 @@ class MockNode {
         }
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as RpcRequest | RpcRequest[];
         const out = Array.isArray(body) ? body.map((m) => this.answer(m)) : this.answer(body);
+        if (this.dropSendReply && [body].flat().some((m) => m.method === "eth_sendRawTransaction")) {
+          req.socket.destroy();
+          return;
+        }
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(out));
       });
     });
@@ -429,7 +434,33 @@ describe("node errors on eth_call", () => {
   });
 });
 
+/** A signer that can only send, like a JsonRpcSigner on a node-managed account. */
+class SendOnlyWallet extends Wallet {
+  override connect(provider: Parameters<Wallet["connect"]>[0]): SendOnlyWallet {
+    return new SendOnlyWallet(this.signingKey, provider);
+  }
+
+  override async signTransaction(): Promise<string> {
+    throw makeError("cannot sign", "UNSUPPORTED_OPERATION", { operation: "signTransaction" });
+  }
+
+  override async sendTransaction(tx: TransactionRequest): Promise<TransactionResponse> {
+    const provider = this.provider;
+    if (provider === null) throw new Error("no provider");
+    return provider.broadcastTransaction(await super.signTransaction(await this.populateTransaction(tx)));
+  }
+}
+
 describe("writes from one key (F33)", () => {
+  it("never resends a write through a send-only signer when the reply is lost", async () => {
+    const n = await node(0);
+    const client = await connect([n.url], new SendOnlyWallet(Wallet.createRandom().privateKey));
+    n.dropSendReply = true;
+    await expect(client.revokeRevocationIndices(CRED_DEF_ID, [0])).rejects.toBeDefined();
+    expect(n.sent.length).toBe(1);
+  });
+
+
   it("two concurrent writes from one client get consecutive nonces", async () => {
     const n = await node(0);
     const client = await connect([n.url], Wallet.createRandom());

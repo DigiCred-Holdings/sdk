@@ -1173,13 +1173,14 @@ export class KanonV2Client {
         const contract = await this.registry(this.config.vdr, name, p, signer);
         const request = await signer.populateTransaction(await contract.getFunction(method).populateTransaction(...args));
         try {
-          return { request, raw: await signer.signTransaction(request) };
+          return { request, signer, raw: await signer.signTransaction(request) };
         } catch (e) {
           if ((e as { code?: unknown }).code !== "UNSUPPORTED_OPERATION") throw e;
-          return { request, hash: (await signer.sendTransaction(request)).hash };
+          return { request, signer, raw: undefined };
         }
       });
-      const hash = signed.hash ?? (await this.broadcast(signed.raw as string));
+      // Outside pool.run: a lost reply to eth_sendTransaction must not be retried or failed over.
+      const hash = signed.raw === undefined ? (await signed.signer.sendTransaction(signed.request)).hash : await this.broadcast(signed.raw);
       const receipt = await this.waitForReceipt(hash, method);
       if (receipt.status !== 1) {
         await this.pool.run((p) => p.call({ ...signed.request, blockTag: receipt.blockNumber })).catch((e: unknown) => {
