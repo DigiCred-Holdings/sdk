@@ -188,7 +188,8 @@ function encodePublicKey(key: DidKeyInput): string {
     case "JsonWebKey2020":
       return hexlify(toUtf8Bytes(JSON.stringify(publicJwk(key))));
     case "Multikey":
-      if (typeof key.publicKey !== "string" || !key.publicKey.startsWith("z")) {
+      // multibase z is base58btc, u is base64url without padding (ML-DSA Multikeys)
+      if (typeof key.publicKey !== "string" || !/^(z[1-9A-HJ-NP-Za-km-z]+|u(?:[A-Za-z0-9_-]{4})*[A-Za-z0-9_-]{2,4})$/.test(key.publicKey)) {
         throw new KanonConversionError(`Multikey ${key.fragment} needs a multibase string`);
       }
       return hexlify(toUtf8Bytes(key.publicKey));

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { Contract, JsonRpcProvider, Network, Wallet, hexlify, randomBytes, toQuantity } from "ethers";
+import { Contract, JsonRpcProvider, Network, Wallet, ZeroHash, hexlify, randomBytes, toQuantity } from "ethers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
@@ -13,6 +13,7 @@ import {
   buildObjectId,
   buildOrgDid,
   isKanonReadError,
+  nextAdminDigest,
   schemaBindingFailures,
   uuidToBytes16,
   uuidV4,
@@ -79,6 +80,7 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     adminB: Wallet.createRandom(),
     adminC: Wallet.createRandom(),
     adminD: Wallet.createRandom(),
+    adminE: Wallet.createRandom(),
     memberB: Wallet.createRandom(),
   };
   const clients: KanonV2Client[] = [];
@@ -164,6 +166,7 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     expect(pending.didDocument.service?.[0].serviceEndpoint).toBe("https://a.example/didcomm");
     expect(pending.didDocumentMetadata.deactivated).toBe(false);
     expect(pending.didDocumentMetadata.kanon).toEqual({ vdr, vdrActive: true, didStatus: "PENDING", orgStatus: "APPROVED" });
+    expect(pending.didDocumentMetadata.versionId).toBe("1");
 
     await adminA.updateDid(orgA, {
       keys: [
@@ -175,6 +178,7 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     const updated = ok(await reader.resolveDid(didA));
     expect(updated.didDocument.verificationMethod).toHaveLength(2);
     expect(updated.didDocument.service).toBeUndefined();
+    expect(updated.didDocumentMetadata.versionId).toBe("2");
 
     await (await clientFor(wallets.adminB)).registerDid(orgB, didDoc());
     await (await clientFor(wallets.adminC)).registerDid(orgC, didDoc());
@@ -182,6 +186,7 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     for (const did of [didA, didB, buildOrgDid(vdr, orgC)]) {
       expect(ok(await reader.resolveDid(did)).didDocumentMetadata.kanon.didStatus).toBe("APPROVED");
     }
+    expect(ok(await reader.resolveDid(didA)).didDocumentMetadata.versionId).toBe("2");
 
     const missing = await reader.resolveDid(buildOrgDid(vdr, uuidV4()));
     expect(isKanonReadError(missing) && missing.error).toBe("notFound");
@@ -524,6 +529,38 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     await (await clientFor(next, { orgUuid: orgD })).acceptAdmin(orgD);
     expect((await orgs.getOrg(uuidToBytes16(orgD))).admin).toBe(next.address);
     expect(await reader.getPendingAdmin(orgD)).toBeNull();
+  });
+
+  it("admin pre-rotation: only the committed cold key rotates, with its salt, and transferAdmin waits", async () => {
+    const orgE = uuidV4();
+    const cold = Wallet.createRandom();
+    const nextCold = Wallet.createRandom();
+    await provider.send("hardhat_setBalance", [cold.address, toQuantity(10n ** 21n)]);
+    await govern(g, [registerOrgCall(g, orgE, wallets.adminE.address, "Org E", CAPS)], `Register org ${orgE}`);
+    const { orgRegistry } = await reader.getRegistries();
+    const salt = hexlify(randomBytes(32));
+    const digest = nextAdminDigest({ chainId, orgRegistry, orgUuid: orgE, nextAdmin: cold.address, salt });
+    const adminE = await clientFor(wallets.adminE);
+
+    expect(await reader.getNextAdminDigest(orgE)).toBeNull();
+    await expectCode(adminE.commitNextAdmin(g.governanceOrgUuid, digest), "notOrgAdmin");
+    await expectCode(adminE.commitNextAdmin(orgE, ZeroHash), "zeroDigest");
+    await adminE.commitNextAdmin(orgE, digest);
+    expect(await reader.getNextAdminDigest(orgE)).toBe(digest);
+    await expectCode(adminE.commitNextAdmin(orgE, digest), "nextAdminAlreadyCommitted");
+    await expectCode(adminE.transferAdmin(orgE, nextCold.address), "preRotationActive");
+
+    const nextSalt = hexlify(randomBytes(32));
+    const nextDigest = nextAdminDigest({ chainId, orgRegistry, orgUuid: orgE, nextAdmin: nextCold.address, salt: nextSalt });
+    const coldE = await clientFor(cold);
+    await expectCode(adminE.rotateAdmin(orgE, salt, nextDigest), "nextAdminMismatch");
+    await expectCode(coldE.rotateAdmin(orgE, nextSalt, nextDigest), "nextAdminMismatch");
+    await coldE.rotateAdmin(orgE, salt, nextDigest);
+
+    const orgs = new Contract(orgRegistry, KANON_V2_ABIS.orgRegistry, provider);
+    expect((await orgs.getOrg(uuidToBytes16(orgE))).admin).toBe(cold.address);
+    expect(await reader.getNextAdminDigest(orgE)).toBe(nextDigest);
+    await expectCode(adminE.addMember(orgE, Wallet.createRandom().address), "notOrgAdmin");
   });
 
   it("rejects a wrong chain id", async () => {

@@ -4,6 +4,7 @@ import {
   type Result,
   type Signer,
   type TransactionReceipt,
+  AbiCoder,
   Contract,
   ErrorFragment,
   Interface,
@@ -176,6 +177,8 @@ export interface DidDocumentMetadata {
   deactivated: boolean;
   created: string;
   updated: string;
+  /** `versionOf`: 1 after registerDid, one more per updateDid. */
+  versionId?: string;
   kanon: { vdr: string; vdrActive: boolean; didStatus: KanonStatus; orgStatus: KanonStatus };
 }
 
@@ -312,6 +315,25 @@ export function uuidV4(): string {
   b[6] = (b[6] & 0x0f) | 0x40;
   b[8] = (b[8] & 0x3f) | 0x80;
   return bytes16ToUuid(hexlify(b));
+}
+
+export interface NextAdminDigestInput {
+  chainId: number | bigint;
+  /** The org registry of the org's VDR (`getRegistries().orgRegistry`). */
+  orgRegistry: string;
+  orgUuid: string;
+  nextAdmin: string;
+  salt: string;
+}
+
+/** The digest `rotateAdmin` rebuilds on chain. Use a fresh next admin key per org, and keep nextAdmin and salt off any RPC until the rotation. */
+export function nextAdminDigest(input: NextAdminDigestInput): string {
+  return keccak256(
+    AbiCoder.defaultAbiCoder().encode(
+      ["uint256", "address", "bytes16", "address", "bytes32"],
+      [input.chainId, input.orgRegistry, uuidToBytes16(input.orgUuid), input.nextAdmin, input.salt],
+    ),
+  );
 }
 
 function lowerFirst(s: string): string {
@@ -734,9 +756,10 @@ export class KanonV2Client {
     try {
       return await this.pool.run(async (p) => {
         const dids = await this.registry(parsed.vdr, "didRegistry", p);
-        const [record, state, vdrActive] = await Promise.all([
+        const [record, state, [version], vdrActive] = await Promise.all([
           dids.getDid(orgId) as Promise<Result>,
           dids.stateOf(orgId) as Promise<Result>,
+          dids.versionOf(orgId) as Promise<Result>,
           this.resolver(p).isActive(parsed.vdr) as Promise<boolean>,
         ]);
         const rec = toChainDidRecord(record);
@@ -747,6 +770,7 @@ export class KanonV2Client {
             deactivated: didStatus === "ARCHIVED" || didStatus === "REVOKED",
             created: isoFromSeconds(rec.createdAt),
             updated: isoFromSeconds(rec.updatedAt),
+            ...(version > 0n ? { versionId: version.toString() } : {}),
             kanon: {
               vdr: parsed.vdr,
               vdrActive: Boolean(vdrActive),
@@ -1408,6 +1432,28 @@ export class KanonV2Client {
       return await this.pool.run(async (p) => {
         const pending = String(await (await this.registry(vdr, "orgRegistry", p)).pendingAdminOf(uuidToBytes16(orgUuid)));
         return /^0x0{40}$/i.test(pending) ? null : pending;
+      });
+    } catch (e) {
+      throw toKanonV2Error(e);
+    }
+  }
+
+  /** Right after, compare `getNextAdminDigest` with the digest recomputed offline. */
+  async commitNextAdmin(orgUuid: string, digest: string): Promise<WriteResult> {
+    return { txHash: (await this.send("orgRegistry", "commitNextAdmin", [uuidToBytes16(orgUuid), digest])).hash };
+  }
+
+  /** Sent by the committed next admin, so this client's signer is the cold next admin key. Works in any org status. */
+  async rotateAdmin(orgUuid: string, salt: string, newNextDigest: string): Promise<WriteResult> {
+    return { txHash: (await this.send("orgRegistry", "rotateAdmin", [uuidToBytes16(orgUuid), salt, newNextDigest])).hash };
+  }
+
+  /** The committed next admin digest, or null when none is committed. */
+  async getNextAdminDigest(orgUuid: string, vdr: string = this.config.vdr): Promise<string | null> {
+    try {
+      return await this.pool.run(async (p) => {
+        const digest = String(await (await this.registry(vdr, "orgRegistry", p)).nextAdminDigestOf(uuidToBytes16(orgUuid)));
+        return /^0x0{64}$/.test(digest) ? null : digest;
       });
     } catch (e) {
       throw toKanonV2Error(e);

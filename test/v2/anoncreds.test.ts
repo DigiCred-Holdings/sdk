@@ -2,6 +2,7 @@ import { Interface, getBytes, hexlify, keccak256, toUtf8Bytes, toUtf8String } fr
 import { describe, expect, it } from "vitest";
 
 import {
+  type ChainDidDocument,
   type DidKeyInput,
   KANON_V2_ABIS,
   KanonConversionError,
@@ -224,6 +225,30 @@ describe("DID document", () => {
     expect(jwkBytes(jwk)).toBe(
       '{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}',
     );
+  });
+
+  // varint of multicodec 0x1210 (mldsa-44-pub), then a 1312 byte key
+  const mldsa44 = `u${Buffer.from([0x90, 0x24, ...seq(1312, 5)]).toString("base64url")}`;
+  const multikeyDoc = (publicKey: DidKeyInput["publicKey"]): ChainDidDocument =>
+    buildChainDidDocument({ keys: [{ fragment: "key-1", type: "Multikey", publicKey }] });
+
+  it.each([
+    ["z base58btc", multikey],
+    ["u base64url ML-DSA-44", mldsa44],
+  ] as const)("stores a %s Multikey as its utf8 bytes and resolves it unchanged", (_name, publicKeyMultibase) => {
+    const chainDoc = multikeyDoc(publicKeyMultibase);
+    expect(chainDoc.verificationMethods[0].publicKey).toBe(hexlify(toUtf8Bytes(publicKeyMultibase)));
+    expect(buildDidDocument(DID, chainDoc).verificationMethod).toEqual([
+      { id: `${DID}#key-1`, type: "Multikey", controller: DID, publicKeyMultibase },
+    ]);
+  });
+
+  it("refuses a Multikey that is not a z base58btc or u base64url multibase string", () => {
+    const badAlphabet = ["z", "z0OIl", `${multikey}=`, "u", "u!!!!", "u====", "uAAAA=", "u+/+/", "u has spaces", "u\u0000\u0001", ` ${mldsa44}`, `${mldsa44}\n`, "uA", "uAAAAA"];
+    for (const junk of ["", multikey.slice(1), `U${mldsa44.slice(1)}`, `m${mldsa44.slice(1)}`, hexlify(ed), ed, jwk, ...badAlphabet]) {
+      expect(() => multikeyDoc(junk)).toThrow(KanonConversionError);
+      expect(() => multikeyDoc(junk)).toThrow(/^Multikey key-1 needs a multibase string$/);
+    }
   });
 });
 
