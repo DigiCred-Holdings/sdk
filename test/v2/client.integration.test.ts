@@ -10,8 +10,10 @@ import {
   KanonV2Client,
   KanonV2Error,
   type KanonReadResult,
+  LIVE,
   buildObjectId,
   buildOrgDid,
+  entryDates,
   isKanonReadError,
   nextAdminDigest,
   schemaBindingFailures,
@@ -268,7 +270,7 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
       revRegId: revRegDefId,
       type: "KANON_NONREV_V2",
       registry: registries.revocationRegistry,
-      circuit: 1,
+      circuit: 2,
       depth: 24,
       graceSeconds: 60,
     });
@@ -279,7 +281,7 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
       issuerId: didA,
       credDefId: credDefA,
       revocDefType: "KANON_NONREV_V2",
-      value: { root: ZERO_ROOT, revEpoch: 0, revEpochStartedAt: 0, nextIndex: 0, revokedCount: 0, graceSeconds: 60, circuit: 1 },
+      value: { root: ZERO_ROOT, revEpoch: 0, revEpochStartedAt: 0, nextIndex: 0, revokedCount: 0, graceSeconds: 60, circuit: 2 },
     });
     const unknownRevReg = await reader.getKanonRevocationRegistry(buildObjectId(didA, "REV_REG_DEF", uuidV4()));
     expect(isKanonReadError(unknownRevReg) && unknownRevReg.error).toBe("notFound");
@@ -452,7 +454,17 @@ describe.skipIf(deploymentPath === undefined)("KanonV2Client against a local cha
     expect((await memberB.revokeRevocationIndices(credDefB, [1])).changed).toBe(0);
     const state = await reader.getRevocationRegistryState(credDefB);
     expect(state).toMatchObject({ exists: true, revEpoch: 1, revokedCount: 1, nextIndex: 2 });
-    expect(await reader.getRevocationLeaf(credDefB, 1)).toBe(0n);
+    const revokedAt = BigInt(state.revEpochStartedAt);
+    const live = await reader.getRevocationEntry(credDefB, 0);
+    expect(live).toMatchObject({ leaf: 11n, revokedAt: LIVE });
+    expect(await reader.getRevocationEntry(credDefB, 1)).toEqual({ leaf: 12n, issuedAt: live.issuedAt, revokedAt });
+    const chunk = await reader.getRevocationChunk(credDefB, 0);
+    expect(chunk.leaves.slice(0, 3)).toEqual([11n, 12n, 0n]);
+    expect(chunk.times.slice(0, 3).map(entryDates)).toEqual([
+      { issuedAt: live.issuedAt, revokedAt: LIVE },
+      { issuedAt: live.issuedAt, revokedAt },
+      { issuedAt: 0n, revokedAt: 0n },
+    ]);
 
     await expectCode(
       memberB.registerCredentialDefinition({ issuerId: didB, schemaId: governedSchema, tag: "again", value: CRED_DEF_VALUE }),

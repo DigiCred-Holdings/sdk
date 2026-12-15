@@ -4,6 +4,7 @@ import {
   KanonRevocationError,
   MAX_HEAD_LAG_SECONDS,
   NONREV_REFERENT,
+  NOW,
   STALE_RETRY_MS,
   STALE_RETRY_POLL_MS,
   type Ver002Reason,
@@ -12,12 +13,12 @@ import {
 import { type AnonCredsPredicate, type RevealedValue, attributeSlots, parseDecimal, revealStatement } from "./encoding";
 import type { BlockHead, ReadAt } from "./holder";
 import type { KanonPoseidon } from "./poseidon";
-import { type NonRevocationWire, type NonRevocationWireEntry, decodeNonRevocationWire } from "./wire";
+import { type NonRevocationRequestLike, type RequestedAttributeLike, nonRevocationAsOf, pastDateCredDefs, subProofReferents } from "./request";
+import { type NonRevocationProofEntry, type NonRevocationWire, decodeNonRevocationWire } from "./wire";
 
-export interface AnonCredsProofRequestLike {
+export interface AnonCredsProofRequestLike extends NonRevocationRequestLike {
   nonce: string;
-  requested_attributes: Record<string, { name?: string; names?: string[]; restrictions?: unknown[] }>;
-  requested_predicates?: Record<string, AnonCredsPredicate & { restrictions?: unknown[] }>;
+  requested_attributes: Record<string, RequestedAttributeLike>;
 }
 
 interface EncodedAttr {
@@ -53,17 +54,25 @@ export interface KanonVerifierReader {
   getCredDefAttrNames(credDefId: string, at?: ReadAt): Promise<string[]>;
   getLatestBlock(): Promise<BlockHead>;
   verifyNonRevocation(credDefId: string, proof: NonRevocationProofInput, at?: ReadAt): Promise<VerifyResultName>;
+  verifyNonRevocationAt(credDefId: string, asOf: bigint, proof: NonRevocationProofInput, at?: ReadAt): Promise<VerifyResultName>;
 }
 
 /** `ver001`: VER-001 failed at the newer block a stale retry moved to (VER-004, one decision block). */
 export type Ver002Result =
   | { ok: true; checked: string[] }
-  | { ok: false; reason: Ver002Reason | "ver001"; credDefId: string; message: string };
+  | {
+      ok: false;
+      reason: Ver002Reason | "ver001";
+      credDefId: string;
+      message: string;
+      /** Cred defs the holder itself declared revoked, whatever `reason` is. A caller that tolerates other reasons must still refuse these. */
+      revoked: string[];
+    };
 
 export interface Ver002Options {
   maxHeadLagSeconds?: number;
   nowSeconds?: () => number;
-  /** How long to wait for a newer head after ROOT_NOT_ACCEPTED. Default STALE_RETRY_MS, 0 turns the retry off. */
+  /** How long to wait for a newer head after ROOT_NOT_ACCEPTED or INVALID_AS_OF. Default STALE_RETRY_MS, 0 turns the retry off. */
   staleRetryMs?: number;
   /** The VER-001 head. Every read runs at it. Without one, VER-002 reads the latest block itself. */
   head?: BlockHead;
@@ -72,6 +81,8 @@ export interface Ver002Options {
    * both checks decide at one block on one rpc url. With `head` and without this there is no retry.
    */
   authorizeAt?: (head: BlockHead) => Promise<string[]>;
+  /** Unix seconds the proof request was created at. Without it a past `non_revoked` is not checked here, see `pastDateCredDefs`. */
+  requestedAt?: number;
 }
 
 /** Why `head` is too old to verify against, or undefined when it is fresh enough. */
@@ -118,32 +129,25 @@ export function subProofStatement(
   requestedProof: AnonCredsRequestedProofLike,
   subProofIndex: number,
 ): SubProofStatement {
-  const referents: string[] = [];
   const revealed: RevealedValue[] = [];
   const predicates: AnonCredsPredicate[] = [];
   for (const [ref, v] of Object.entries(requestedProof.revealed_attrs ?? {})) {
     if (v.sub_proof_index !== subProofIndex) continue;
     const name = proofRequest.requested_attributes[ref]?.name;
     if (name === undefined) throw new KanonRevocationError("unbindable", `revealed referent ${ref} is not a single attribute in the request`);
-    referents.push(ref);
     revealed.push({ name, encoded: v.encoded });
   }
-  for (const [ref, group] of Object.entries(requestedProof.revealed_attr_groups ?? {})) {
+  for (const group of Object.values(requestedProof.revealed_attr_groups ?? {})) {
     if (group.sub_proof_index !== subProofIndex) continue;
-    referents.push(ref);
     for (const [name, v] of Object.entries(group.values)) revealed.push({ name, encoded: v.encoded });
-  }
-  for (const [ref, v] of Object.entries(requestedProof.unrevealed_attrs ?? {})) {
-    if (v.sub_proof_index === subProofIndex) referents.push(ref);
   }
   for (const [ref, v] of Object.entries(requestedProof.predicates ?? {})) {
     if (v.sub_proof_index !== subProofIndex) continue;
     const p = proofRequest.requested_predicates?.[ref];
     if (p === undefined) throw new KanonRevocationError("unbindable", `predicate referent ${ref} is not in the request`);
-    referents.push(ref);
     predicates.push({ name: p.name, p_type: p.p_type, p_value: p.p_value });
   }
-  return { referents: [...new Set(referents)].sort(), revealed, predicates };
+  return { referents: subProofReferents(requestedProof, subProofIndex), revealed, predicates };
 }
 
 function sameSet(a: readonly string[], b: readonly string[]): boolean {
@@ -152,20 +156,39 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
   return sa.size === sb.size && [...sa].every((v) => sb.has(v));
 }
 
-function hasNonRevReferent(proofRequest: AnonCredsProofRequestLike): boolean {
-  const r = proofRequest.requested_attributes[NONREV_REFERENT];
-  return r !== undefined && r.name === NONREV_REFERENT && r.names === undefined && (r.restrictions ?? []).length === 0;
+function requestAsOf(proofRequest: AnonCredsProofRequestLike, credDefId: string): bigint | undefined {
+  try {
+    return nonRevocationAsOf(proofRequest);
+  } catch (e) {
+    fail("kanon_rev_request", credDefId, e instanceof Error ? e.message : String(e));
+  }
+}
+
+function declaredRevoked(presentation: AnonCredsPresentationLike): string[] {
+  try {
+    const { entries } = decodeNonRevocationWire(presentation.requested_proof.self_attested_attrs?.[NONREV_REFERENT] ?? "");
+    return entries.flatMap((e) => ("revoked" in e ? [e.credDefId] : []));
+  } catch {
+    return [];
+  }
 }
 
 interface PendingCheck {
   credDefId: string;
-  entry: NonRevocationWireEntry;
+  entry: NonRevocationProofEntry;
   revealDigest: bigint;
+}
+
+interface StaleCheck {
+  credDefId: string;
+  reason: "kanon_rev_stale" | "kanon_rev_as_of";
+  message: string;
 }
 
 /**
  * VER-002 (CLIENT-SPEC, REVOCATION.md section 7). Runs for every did:kanon cred def with a revRegId, whatever the
- * request declared. Call it only after the AnonCreds verify and VER-001 passed.
+ * request declared. Call it only after the AnonCreds verify and VER-001 passed, with the proof request the verifier
+ * saved, because that is where the date comes from. `kanon_revoked` is returned only when everything else passed.
  */
 export async function verifyNonRevocationPresentation(
   reader: KanonVerifierReader,
@@ -177,13 +200,17 @@ export async function verifyNonRevocationPresentation(
   const maxLag = options.maxHeadLagSeconds ?? MAX_HEAD_LAG_SECONDS;
   const now = options.nowSeconds ?? ((): number => Math.floor(Date.now() / 1000));
   const checks: PendingCheck[] = [];
+  const revoked: string[] = [];
   let head = options.head;
   const headFor = async (credDefId: string): Promise<BlockHead> => {
     head ??= await rpc(credDefId, () => reader.getLatestBlock());
     return head;
   };
   try {
+    const [pastDated] = options.requestedAt === undefined ? [] : pastDateCredDefs(proofRequest, presentation, options.requestedAt);
+    if (pastDated !== undefined) fail("kanon_rev_past_date", pastDated, "the request asks for a past date with non_revoked");
     let wire: NonRevocationWire | undefined;
+    let asOf = NOW;
     for (const [i, identifier] of presentation.identifiers.entries()) {
       const credDefId = identifier.cred_def_id;
       if (!credDefId.startsWith("did:kanon:")) continue;
@@ -194,10 +221,12 @@ export async function verifyNonRevocationPresentation(
       if (revRegId === null) continue;
 
       if (wire === undefined) {
+        const requested = requestAsOf(proofRequest, credDefId);
         const value = presentation.requested_proof.self_attested_attrs?.[NONREV_REFERENT];
-        if (!hasNonRevReferent(proofRequest) || typeof value !== "string") {
+        if (requested === undefined || typeof value !== "string") {
           fail("kanon_rev_missing", credDefId, "the request or the presentation has no kanon_nonrev value");
         }
+        asOf = requested;
         try {
           wire = decodeNonRevocationWire(value);
         } catch (e) {
@@ -222,6 +251,11 @@ export async function verifyNonRevocationPresentation(
         fail("kanon_rev_missing", credDefId, `${matches.length} kanon_nonrev entries match sub-proof ${i}`);
       }
       const entry = matches[0];
+      if ("revoked" in entry) {
+        if (asOf !== NOW) fail("kanon_rev_missing", credDefId, "a dated request was answered with a revoked entry");
+        revoked.push(credDefId);
+        continue;
+      }
       if (
         (entry.tagSalt !== undefined && entry.tagSalt !== wire.tagSalt) ||
         (entry.presentationTag !== undefined && entry.presentationTag !== wire.presentationTag)
@@ -230,11 +264,16 @@ export async function verifyNonRevocationPresentation(
       }
       checks.push({ credDefId, entry, revealDigest });
     }
-    if (checks.length === 0 || wire === undefined || head === undefined) return { ok: true, checked: [] };
+    if (wire === undefined || head === undefined) {
+      if ((requestAsOf(proofRequest, "-") ?? NOW) !== NOW) {
+        fail("kanon_rev_missing", "-", "a dated request, and no revocable did:kanon credential in the presentation");
+      }
+      return { ok: true, checked: [] };
+    }
     const presentationTag = BigInt(wire.presentationTag);
     const tagSalt = BigInt(wire.tagSalt);
 
-    const first = checks[0].credDefId;
+    const first = checks[0]?.credDefId ?? revoked[0];
     const readHead = async (): Promise<BlockHead> => rpc(first, () => reader.getLatestBlock());
     const requireFresh = (h: BlockHead): void => {
       const stale = headLagFailure(h, maxLag, now);
@@ -248,24 +287,26 @@ export async function verifyNonRevocationPresentation(
     } catch (e) {
       fail("kanon_rev_invalid", first, e instanceof Error ? e.message : String(e));
     }
-    const staleAt = async (at: BlockHead): Promise<string | null> => {
+    const staleAt = async (at: BlockHead): Promise<StaleCheck | null> => {
       for (const c of checks) {
+        const proof: NonRevocationProofInput = {
+          proof: c.entry.proof,
+          root: BigInt(c.entry.root),
+          nonce,
+          revealDigest: c.revealDigest,
+          presentationTag,
+          tagSalt,
+        };
         const result = await rpc(c.credDefId, () =>
-          reader.verifyNonRevocation(
-            c.credDefId,
-            {
-              proof: c.entry.proof,
-              root: BigInt(c.entry.root),
-              nonce,
-              revealDigest: c.revealDigest,
-              presentationTag,
-              tagSalt,
-            },
-            at,
-          ),
+          asOf === NOW ? reader.verifyNonRevocation(c.credDefId, proof, at) : reader.verifyNonRevocationAt(c.credDefId, asOf, proof, at),
         );
-        if (result === "ROOT_NOT_ACCEPTED") return c.credDefId;
-        if (result !== "OK") fail("kanon_rev_invalid", c.credDefId, `verifyNonRevocation returned ${result}`);
+        if (result === "ROOT_NOT_ACCEPTED") {
+          return { credDefId: c.credDefId, reason: "kanon_rev_stale", message: "the proof root is no longer accepted" };
+        }
+        if (result === "INVALID_AS_OF") {
+          return { credDefId: c.credDefId, reason: "kanon_rev_as_of", message: `${asOf} is not before the block time of our rpc head` };
+        }
+        if (result !== "OK") fail("kanon_rev_invalid", c.credDefId, `the registry returned ${result}`);
       }
       return null;
     };
@@ -280,7 +321,7 @@ export async function verifyNonRevocationPresentation(
       const next = await readHead();
       if (next.number <= current.number) continue;
       requireFresh(next);
-      const retried = stale;
+      const retried = stale.credDefId;
       current = next;
       stale = await staleAt(current);
       if (stale === null && authorizeAt !== undefined) {
@@ -293,10 +334,13 @@ export async function verifyNonRevocationPresentation(
         if (failures.length > 0) fail("ver001", retried, `VER-001 failed at block ${current.number}: ${failures.join("; ")}`);
       }
     }
-    if (stale !== null) fail("kanon_rev_stale", stale, "the proof root is no longer accepted");
+    if (stale !== null) fail(stale.reason, stale.credDefId, stale.message);
+    if (revoked.length > 0) fail("kanon_revoked", revoked[0], `the holder shared a revoked credential: ${revoked.join(", ")}`);
     return { ok: true, checked: checks.map((c) => c.credDefId) };
   } catch (e) {
-    if (e instanceof Ver002Failure) return { ok: false, reason: e.reason, credDefId: e.credDefId, message: e.message };
+    if (e instanceof Ver002Failure) {
+      return { ok: false, reason: e.reason, credDefId: e.credDefId, message: e.message, revoked: declaredRevoked(presentation) };
+    }
     throw e;
   }
 }

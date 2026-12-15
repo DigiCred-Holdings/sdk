@@ -5,8 +5,10 @@ import {
   ACTIVATION_START_BLOCK_OFFSET,
   CHUNK_SIZE,
   KanonRevocationError,
+  LIVE,
   LOG_PAGE_BLOCKS,
   MAX_HEAD_LAG_SECONDS,
+  NOW,
   WIRE_VERSION,
 } from "./constants";
 import {
@@ -22,7 +24,7 @@ import {
 } from "./encoding";
 import type { KanonPoseidon } from "./poseidon";
 import type { KanonCircuitInput, KanonProver } from "./prover";
-import { type RevocationChunk, chunkIndexOf, verifiedPath } from "./tree";
+import { type EntryDates, type RevocationChunk, chunkIndexOf, entryDates, verifiedPath } from "./tree";
 import { type NonRevocationWire, encodeNonRevocationWire } from "./wire";
 
 export interface BlockHead {
@@ -57,7 +59,6 @@ export interface RevocationRegistryState {
 export interface KanonHolderReader {
   getLatestBlock(): Promise<BlockHead>;
   findLeafInserted(credDefId: string, fromBlock: number, toBlock: number): Promise<LeafInsertedLog[]>;
-  getRevocationLeaf(credDefId: string, index: number, blockTag?: number): Promise<bigint>;
   getRevocationRegistryState(credDefId: string, blockTag?: number): Promise<RevocationRegistryState>;
   getRevocationChunk(credDefId: string, chunkIndex: number, blockTag?: number): Promise<RevocationChunk>;
 }
@@ -114,7 +115,8 @@ export interface FoundLeaf {
 
 /**
  * Scans LeafInserted by the cred def topic only, in pages of LOG_PAGE_BLOCKS, from `startBlock` to the head.
- * Returns null when the leaf is not on chain yet. The index is trusted only after `leafAt(index) == leaf`.
+ * Returns null when the leaf is not on chain yet. The index is trusted only when its chunk slot holds
+ * the leaf, and reading the chunk keeps the exact index from the RPC.
  */
 export async function findLeafIndex(
   reader: KanonHolderReader,
@@ -125,16 +127,16 @@ export async function findLeafIndex(
     const to = Math.min(head, from + LOG_PAGE_BLOCKS - 1);
     const hit = (await reader.findLeafInserted(args.credDefId, from, to)).find((l) => l.leaf === args.leaf);
     if (hit === undefined) continue;
-    const onChain = await reader.getRevocationLeaf(args.credDefId, hit.index);
-    // 0 means already revoked, which the next sync reports.
-    if (onChain === args.leaf || onChain === 0n) return { index: hit.index, blockNumber: hit.blockNumber };
+    const chunk = await reader.getRevocationChunk(args.credDefId, chunkIndexOf(hit.index));
+    if (chunk.leaves[hit.index & (CHUNK_SIZE - 1)] === args.leaf) return { index: hit.index, blockNumber: hit.blockNumber };
     throw new KanonRevocationError("leafMismatch", `leaf at index ${hit.index} is not this credential's leaf`);
   }
   return null;
 }
 
-export interface SyncedCredential {
+export interface SyncedCredential extends EntryDates {
   blockNumber: number;
+  blockTimestamp: number;
   root: bigint;
   revEpoch: number;
   revoked: boolean;
@@ -172,22 +174,52 @@ export async function syncCredential(
     throw new KanonRevocationError("inconsistentRead", "registryOf and chunk disagree at the same block");
   }
   if (args.leafIndex >= chunk.nextIndex) throw new KanonRevocationError("notInserted", `index ${args.leafIndex} is not inserted yet`);
-  const onChain = chunk.leaves[args.leafIndex & (CHUNK_SIZE - 1)];
-  if (onChain !== 0n && onChain !== args.leaf) {
+  const slot = args.leafIndex & (CHUNK_SIZE - 1);
+  if (chunk.leaves[slot] !== args.leaf) {
     throw new KanonRevocationError("leafMismatch", `leaf at index ${args.leafIndex} is not this credential's leaf`);
   }
   const path = verifiedPath(poseidon, args.leafIndex, chunk);
-  return { blockNumber, root: chunk.root, revEpoch: chunk.revEpoch, revoked: onChain === 0n, path };
+  const dates = entryDates(chunk.times[slot]);
+  return {
+    blockNumber,
+    blockTimestamp: head.timestamp,
+    root: chunk.root,
+    revEpoch: chunk.revEpoch,
+    revoked: dates.revokedAt !== LIVE,
+    ...dates,
+    path,
+  };
 }
 
-export interface HolderCredentialProofInput {
+/**
+ * Throws unless the entry was live at `asOf` and that moment is before the synced block. Call it before proving: a
+ * native witness generator does not check the dates, so it can return a proof that never verifies.
+ */
+export function assertLiveAt(
+  synced: Pick<SyncedCredential, "issuedAt" | "revokedAt" | "blockTimestamp">,
+  asOf: bigint,
+  credDefId: string,
+): void {
+  if (asOf !== NOW && asOf >= BigInt(synced.blockTimestamp)) {
+    throw new KanonRevocationError("as_of_in_future", `${asOf} is not before the synced block time ${synced.blockTimestamp}`);
+  }
+  if (asOf < synced.issuedAt) {
+    throw new KanonRevocationError("not_issued_yet", `the ${credDefId} credential was issued at ${synced.issuedAt}, after ${asOf}`);
+  }
+  if (asOf >= synced.revokedAt) {
+    throw new KanonRevocationError("credential_revoked", `the ${credDefId} credential was revoked at ${synced.revokedAt}`, synced.revokedAt);
+  }
+}
+
+export interface HolderCredentialProofInput extends Pick<SyncedCredential, "root" | "issuedAt" | "revokedAt" | "blockTimestamp"> {
   credDefId: string;
   attrNames: readonly string[];
   encodedValues: Readonly<Record<string, string>>;
   secret: Pick<HolderSecret, "lsLo" | "lsHi" | "blind">;
   leafIndex: number;
-  root: bigint;
   path: readonly bigint[];
+  /** The person chose to share this credential although it is revoked. Never set it by default, dated requests ignore it. */
+  allowRevoked?: boolean;
   /** Attribute and predicate referents of the proof request this credential answers. */
   referents: readonly string[];
   /** Attribute names this credential reveals. */
@@ -201,22 +233,32 @@ export interface NonRevocationPresentation {
   encoded: string;
 }
 
-/** One proof per revocable credential, all sharing one tagSalt and presentationTag (REVOCATION.md section 6 step 6). */
+/**
+ * One entry per revocable credential, all sharing one tagSalt and presentationTag (REVOCATION.md section 6 step 6).
+ * `asOf` is `nonRevocationAsOf` of the request. Every date is checked before the first proof.
+ */
 export async function createNonRevocationPresentation(
   prover: KanonProver,
   poseidon: KanonPoseidon,
-  args: { nonce: string; credentials: readonly HolderCredentialProofInput[]; tagSalt?: bigint },
+  args: { nonce: string; asOf: bigint; credentials: readonly HolderCredentialProofInput[]; tagSalt?: bigint },
 ): Promise<NonRevocationPresentation> {
   if (args.credentials.length === 0) throw new KanonRevocationError("invalidInput", "no revocable credentials to prove");
   const { lsLo, lsHi } = args.credentials[0].secret;
   if (args.credentials.some((c) => c.secret.lsLo !== lsLo || c.secret.lsHi !== lsHi)) {
     throw new KanonRevocationError("invalidInput", "every credential in one presentation must use the same link secret");
   }
+  const isSharedRevoked = (c: HolderCredentialProofInput): boolean => c.allowRevoked === true && args.asOf === NOW && c.revokedAt !== LIVE;
+  for (const c of args.credentials) if (!isSharedRevoked(c)) assertLiveAt(c, args.asOf, c.credDefId);
   const nonce = parseDecimal(args.nonce, "proof request nonce");
   const tagSalt = args.tagSalt ?? randomFieldElement31();
   const presentationTag = poseidon.presentationTag(lsLo, lsHi, nonce, tagSalt);
   const entries: NonRevocationWire["entries"] = [];
   for (const c of args.credentials) {
+    const referents = [...new Set(c.referents)].sort();
+    if (isSharedRevoked(c)) {
+      entries.push({ credDefId: c.credDefId, referents, revoked: true });
+      continue;
+    }
     const slots = attributeSlots(c.attrNames);
     const attrs = attributeFelts(slots, c.encodedValues);
     const byName = new Map(Object.entries(c.encodedValues).map(([n, v]) => [normalizeAttrName(n), v]));
@@ -236,9 +278,12 @@ export async function createNonRevocationPresentation(
       revealDigest: poseidon.revealDigest(statement.maskNum, statement.masked, statement.triples),
       presentationTag,
       tagSalt,
+      asOf: args.asOf,
       lsLo,
       lsHi,
       blind: c.secret.blind,
+      issuedAt: c.issuedAt,
+      revokedAt: c.revokedAt,
       attrs,
       revealMask: statement.revealMask,
       predIndex: statement.triples.map((t) => t.slot),
@@ -248,7 +293,7 @@ export async function createNonRevocationPresentation(
       pathElements: [...c.path],
     };
     const { proof } = await prover.prove(input);
-    entries.push({ credDefId: c.credDefId, referents: [...new Set(c.referents)].sort(), root: c.root.toString(), proof });
+    entries.push({ credDefId: c.credDefId, referents, root: c.root.toString(), proof });
   }
   const wire: NonRevocationWire = {
     v: WIRE_VERSION,

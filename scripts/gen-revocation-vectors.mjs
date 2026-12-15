@@ -12,11 +12,17 @@ const DEPTH = 24;
 const CHUNK_BITS = 8;
 const N_ATTR = 16;
 const N_PRED = 2;
-const TAGS = { LEAF_TAG: 1n, NODE_TAG: 2n, HOLDER_TAG: 3n, PTAG_TAG: 4n, REVEAL_TAG: 5n };
+const TAGS = { LEAF_TAG: 1n, NODE_TAG: 2n, HOLDER_TAG: 3n, PTAG_TAG: 4n, REVEAL_TAG: 5n, ENTRY_TAG: 6n };
 const OPS = { NONE: 0, GE: 1, LE: 2 };
 const I32_OFFSET = 2n ** 31n;
 const U32_LIMIT = 2n ** 32n;
 const ENTROPY_PREFIX = "kanon:hc1:";
+const LIVE = 2n ** 64n - 1n;
+const NOW = 2n ** 64n - 2n;
+const CIRCUIT_ID = 2;
+const WIRE_VERSION = 2;
+// Block times of the tree steps. Far enough ahead that a local chain can always be moved to them.
+const T0 = 2_000_000_000;
 const EXPECTED_ZERO_ROOT = 4246502362692190979724870399051092888131299617337206362676313193849720805667n;
 
 const VDR = "ncedu";
@@ -220,7 +226,12 @@ export async function generate() {
     holders.push({ linkSecret, lsLo, lsHi, blind, holderCommit, entropy, values, attrs, attrHash, leaf });
   }
 
+  const timesWord = (e) => BigInt(e.issuedAt) + (BigInt(e.revokedAt) << 64n);
+  const entryHash = (e) => H([TAGS.ENTRY_TAG, e.leaf, timesWord(e)]);
+  const entryCase = (e) => ({ leaf: s(e.leaf), issuedAt: s(e.issuedAt), revokedAt: s(e.revokedAt), times: s(timesWord(e)), entry: s(entryHash(e)) });
+
   const tree = new SparseTree(H, zeros);
+  const entries = [];
   const state = { nextIndex: 0, revEpoch: 0, revokedCount: 0 };
   const rootEpoch = new Map();
   const tag = (root) => rootEpoch.set(s(root), state.revEpoch);
@@ -235,19 +246,24 @@ export async function generate() {
     { op: "revoke", indices: [4] },
     { op: "revoke", indices: [1, 4] },
     { op: "insert", leaves: [5] },
-  ];
+  ].map((st, i) => ({ ...st, time: T0 + 100 * (i + 1) }));
   const rootsAfterStep = [];
   const steps = script.map((st, stepNo) => {
     let extra;
     if (st.op === "insert") {
       const firstIndex = state.nextIndex;
-      for (const h of st.leaves) tree.set(state.nextIndex++, holders[h].leaf);
+      for (const h of st.leaves) {
+        entries.push({ leaf: holders[h].leaf, issuedAt: st.time, revokedAt: LIVE });
+        tree.set(state.nextIndex, entryHash(entries[state.nextIndex]));
+        state.nextIndex++;
+      }
       extra = { leaves: st.leaves.map((h) => s(holders[h].leaf)), firstIndex };
     } else {
       let changed = 0;
       for (const idx of st.indices) {
-        if (tree.node(0, idx) === 0n) continue;
-        tree.set(idx, 0n);
+        if (entries[idx].revokedAt !== LIVE) continue;
+        entries[idx].revokedAt = st.time;
+        tree.set(idx, entryHash(entries[idx]));
         changed++;
       }
       if (changed > 0) {
@@ -259,24 +275,31 @@ export async function generate() {
     const root = tree.root();
     tag(root);
     rootsAfterStep.push(root);
-    const { leaves, upperSiblings } = tree.chunk(0);
+    const { upperSiblings } = tree.chunk(0);
     return {
       step: stepNo + 1,
       op: st.op,
+      time: st.time,
       ...extra,
       root: s(root),
       revEpoch: state.revEpoch,
       nextIndex: state.nextIndex,
       revokedCount: state.revokedCount,
-      chunk0: { leaves: leaves.slice(0, state.nextIndex).map(s), upperSiblings: upperSiblings.map(s) },
+      chunk0: { leaves: entries.map((e) => s(e.leaf)), times: entries.map((e) => s(timesWord(e))), upperSiblings: upperSiblings.map(s) },
     };
   });
 
-  assert(rootsAfterStep[5] === rootsAfterStep[3], "revoking the last slot recurs the root from before that insert");
-  assert(rootEpoch.get(s(rootsAfterStep[3])) === 1, "recurring root is re-tagged with the current epoch");
+  assert(new Set(rootsAfterStep.map(s)).size === script.length, "no root recurs");
 
-  const finalChunk = tree.chunk(0);
-  const livePaths = [0, 2, 3, 5].map((index) => ({ index, leaf: s(tree.node(0, index)), pathElements: tree.path(index).map(s) }));
+  const slots256 = Array.from({ length: 1 << CHUNK_BITS }, (_, i) => entries[i]);
+  const finalChunk = {
+    leaves: slots256.map((e) => e?.leaf ?? 0n),
+    times: slots256.map((e) => (e ? timesWord(e) : 0n)),
+    upperSiblings: tree.chunk(0).upperSiblings,
+  };
+  const pathOf = (index) => ({ index, ...entryCase(entries[index]), pathElements: tree.path(index).map(s) });
+  const livePaths = [0, 2, 3, 5].map(pathOf);
+  const revokedPaths = [1, 4].map(pathOf);
 
   const roots = [...rootEpoch.entries()].map(([root, epoch]) => ({
     root,
@@ -285,69 +308,132 @@ export async function generate() {
     previousEpoch: epoch + 1 === state.revEpoch,
   }));
 
-  const holderIndex = 5;
-  const presenter = holders[holderIndex];
-  const nonce = "1234567890123456789012";
-  const proofRequest = {
-    name: "knr2-vector",
-    version: "1.0",
-    nonce,
-    requested_attributes: {
-      attr1_referent: { name: "degree", restrictions: [{ cred_def_id: CRED_DEF_ID }] },
-      attr2_referent: { names: ["First Name", "last_name"], restrictions: [{ cred_def_id: CRED_DEF_ID }] },
-      kanon_nonrev: { name: "kanon_nonrev" },
-    },
-    requested_predicates: {
-      pred1_referent: { name: "gpa", p_type: ">=", p_value: 300, restrictions: [{ cred_def_id: CRED_DEF_ID }] },
-      pred2_referent: { name: "graduation_year", p_type: "<", p_value: 2030, restrictions: [{ cred_def_id: CRED_DEF_ID }] },
-    },
-  };
-  const requestedProof = {
-    revealed_attrs: { attr1_referent: { sub_proof_index: 0, ...presenter.values.degree } },
-    revealed_attr_groups: {
-      attr2_referent: {
-        sub_proof_index: 0,
-        values: { "First Name": presenter.values["First Name"], last_name: presenter.values.last_name },
-      },
-    },
-    predicates: { pred1_referent: { sub_proof_index: 0 }, pred2_referent: { sub_proof_index: 0 } },
+  const finalRoot = tree.root();
+  const placeholderProof = ["1", "2", "3", "4", "5", "6", "7", "8"];
+  const wireCase = (object) => {
+    const json = JSON.stringify(object);
+    return { object, json, encoded: base64url(json) };
   };
 
-  const revealMask = Array(N_ATTR).fill(0);
-  revealMask[slotOf("degree")] = 1;
-  revealMask[slotOf("First Name")] = 1;
-  revealMask[slotOf("last_name")] = 1;
-  const maskNum = revealMask.reduce((acc, bit, i) => acc + (BigInt(bit) << BigInt(i)), 0n);
-  const masked = presenter.attrs.map((v, i) => (revealMask[i] ? v : 0n));
-  const triples = sortTriples(
-    Object.values(proofRequest.requested_predicates).map((p) => {
-      const m = mapPredicate(p.p_type, p.p_value);
-      assert(m.bindable, "presentation predicates bindable");
-      return [slotOf(p.name), m.op, m.thr];
-    }),
-  );
-  for (const [slot, op, thr] of triples) {
-    if (op === OPS.GE) assert(presenter.attrs[slot] >= thr, "GE holds");
-    if (op === OPS.LE) assert(presenter.attrs[slot] <= thr, "LE holds");
-  }
-  const maskedHash = H(masked);
-  const predHash = H(triples.flat());
-  const revealDigest = H([TAGS.REVEAL_TAG, maskNum, maskedHash, predHash]);
-  const tagSalt = det("tagSalt", 31);
-  const presentationTag = H([TAGS.PTAG_TAG, presenter.lsLo, presenter.lsHi, BigInt(nonce), tagSalt]);
-  const finalRoot = tree.root();
-  const referents = Object.entries({ ...requestedProof.revealed_attrs, ...requestedProof.revealed_attr_groups, ...requestedProof.predicates })
-    .filter(([, v]) => v.sub_proof_index === 0)
-    .map(([k]) => k)
-    .sort();
-  const placeholderProof = ["1", "2", "3", "4", "5", "6", "7", "8"];
-  const wireObject = {
-    v: 1,
-    tagSalt: s(tagSalt),
-    presentationTag: s(presentationTag),
-    entries: [{ credDefId: CRED_DEF_ID, referents, root: s(finalRoot), proof: placeholderProof }],
+  const present = (holderIndex, asOf, saltLabel) => {
+    const presenter = holders[holderIndex];
+    const nonce = "1234567890123456789012";
+    const proofRequest = {
+      name: "knr2-vector",
+      version: "1.0",
+      nonce,
+      requested_attributes: {
+        attr1_referent: { name: "degree", restrictions: [{ cred_def_id: CRED_DEF_ID }] },
+        attr2_referent: { names: ["First Name", "last_name"], restrictions: [{ cred_def_id: CRED_DEF_ID }] },
+        kanon_nonrev: { name: asOf === NOW ? "kanon_nonrev" : `kanon_nonrev_at:${asOf}` },
+      },
+      requested_predicates: {
+        pred1_referent: { name: "gpa", p_type: ">=", p_value: 300, restrictions: [{ cred_def_id: CRED_DEF_ID }] },
+        pred2_referent: { name: "graduation_year", p_type: "<", p_value: 2030, restrictions: [{ cred_def_id: CRED_DEF_ID }] },
+      },
+    };
+    const requestedProof = {
+      revealed_attrs: { attr1_referent: { sub_proof_index: 0, ...presenter.values.degree } },
+      revealed_attr_groups: {
+        attr2_referent: {
+          sub_proof_index: 0,
+          values: { "First Name": presenter.values["First Name"], last_name: presenter.values.last_name },
+        },
+      },
+      predicates: { pred1_referent: { sub_proof_index: 0 }, pred2_referent: { sub_proof_index: 0 } },
+    };
+
+    const revealMask = Array(N_ATTR).fill(0);
+    revealMask[slotOf("degree")] = 1;
+    revealMask[slotOf("First Name")] = 1;
+    revealMask[slotOf("last_name")] = 1;
+    const maskNum = revealMask.reduce((acc, bit, i) => acc + (BigInt(bit) << BigInt(i)), 0n);
+    const masked = presenter.attrs.map((v, i) => (revealMask[i] ? v : 0n));
+    const triples = sortTriples(
+      Object.values(proofRequest.requested_predicates).map((p) => {
+        const m = mapPredicate(p.p_type, p.p_value);
+        assert(m.bindable, "presentation predicates bindable");
+        return [slotOf(p.name), m.op, m.thr];
+      }),
+    );
+    for (const [slot, op, thr] of triples) {
+      if (op === OPS.GE) assert(presenter.attrs[slot] >= thr, "GE holds");
+      if (op === OPS.LE) assert(presenter.attrs[slot] <= thr, "LE holds");
+    }
+    const maskedHash = H(masked);
+    const predHash = H(triples.flat());
+    const revealDigest = H([TAGS.REVEAL_TAG, maskNum, maskedHash, predHash]);
+    const tagSalt = det(saltLabel, 31);
+    const presentationTag = H([TAGS.PTAG_TAG, presenter.lsLo, presenter.lsHi, BigInt(nonce), tagSalt]);
+    const referents = Object.entries({ ...requestedProof.revealed_attrs, ...requestedProof.revealed_attr_groups, ...requestedProof.predicates })
+      .filter(([, v]) => v.sub_proof_index === 0)
+      .map(([k]) => k)
+      .sort();
+    const wireObject = {
+      v: WIRE_VERSION,
+      tagSalt: s(tagSalt),
+      presentationTag: s(presentationTag),
+      entries: [{ credDefId: CRED_DEF_ID, referents, root: s(finalRoot), proof: placeholderProof }],
+    };
+    return {
+      holderIndex,
+      leafIndex: holderIndex,
+      asOf: s(asOf),
+      proofRequest,
+      requestedProof,
+      revealMask,
+      maskNum: s(maskNum),
+      masked: masked.map(s),
+      maskedHash: s(maskedHash),
+      predicateTriples: triples.map(([slot, op, thr]) => [slot, op, s(thr)]),
+      predicateHash: s(predHash),
+      revealDigest: s(revealDigest),
+      nonce,
+      tagSalt: s(tagSalt),
+      presentationTag: s(presentationTag),
+      publicSignals: [finalRoot, credDefFelt, BigInt(nonce), revealDigest, presentationTag, tagSalt, asOf].map(s),
+      wire: { placeholderProof: true, ...wireCase(wireObject) },
+    };
   };
-  const wireJson = JSON.stringify(wireObject);
+  const presentation = present(5, NOW, "tagSalt");
+  const datedAsOf = BigInt(T0 + 650);
+  assert(entries[1].issuedAt <= datedAsOf && datedAsOf < entries[1].revokedAt, "holder 1 was live at datedAsOf and is revoked now");
+  const datedPresentation = present(1, datedAsOf, "tagSalt/dated");
+
+  const { tagSalt, presentationTag, entries: [liveEntry] } = presentation.wire.object;
+  const { root: _root, proof: _proof, ...bareEntry } = liveEntry;
+  const wireWith = (...wireEntries) => ({ v: WIRE_VERSION, tagSalt, presentationTag, entries: wireEntries });
+  const revokedEntry = { ...bareEntry, revoked: true };
+  const wireCases = {
+    revoked: wireCase(wireWith(revokedEntry)),
+    invalid: [
+      ["version 1", { ...presentation.wire.object, v: 1 }],
+      ["no entries", wireWith()],
+      ["neither proof nor revoked", wireWith(bareEntry)],
+      ["revoked with a proof", wireWith({ ...liveEntry, revoked: true })],
+      ["revoked false", wireWith({ ...bareEntry, revoked: false })],
+      ["revoked as text", wireWith({ ...bareEntry, revoked: "true" })],
+      ["revoked with a root", wireWith({ ...revokedEntry, root: liveEntry.root })],
+      ["root without a proof", wireWith({ ...bareEntry, root: liveEntry.root })],
+      ["unknown entry key", wireWith({ ...liveEntry, asOf: s(datedAsOf) })],
+      ["unknown top level key", { ...presentation.wire.object, asOf: s(datedAsOf) }],
+    ].map(([why, object]) => ({ why, ...wireCase(object) })),
+  };
+
+  const requestCases = {
+    valid: [
+      { name: "kanon_nonrev", asOf: null },
+      { name: "kanon_nonrev_at:1", asOf: "1" },
+      { name: `kanon_nonrev_at:${datedAsOf}`, asOf: s(datedAsOf) },
+      { name: "kanon_nonrev_at:999999999999", asOf: "999999999999" },
+    ],
+    invalidNames: [
+      "kanon_nonrev_at", "kanon_nonrev_at:", "kanon_nonrev_at:0", "kanon_nonrev_at:01", "kanon_nonrev_at:-1", "kanon_nonrev_at:+1",
+      "kanon_nonrev_at:1.5", "kanon_nonrev_at:1e9", "kanon_nonrev_at:0x10", "kanon_nonrev_at: 1", "kanon_nonrev_at:1 ",
+      "kanon_nonrev_at:1\n", "kanon_nonrev_at:\u0661", "kanon_nonrev_at:1000000000000", "Kanon_nonrev", "kanon nonrev", "kanon_nonrev_at:now",
+      "kanon_nonrev:1", `kanon_nonrev_at:${NOW}`,
+    ],
+  };
 
   return {
     description: "KNR-2 vectors, contracts/docs/v2/REVOCATION.md section 11 step 0. Generated by sdk/scripts/gen-revocation-vectors.mjs with circomlibjs 0.1.7 Poseidon. Bigints are decimal strings.",
@@ -357,6 +443,11 @@ export async function generate() {
       depth: DEPTH,
       chunkBits: CHUNK_BITS,
       nAttr: N_ATTR,
+      maxInsert: 128,
+      circuitId: CIRCUIT_ID,
+      wireVersion: WIRE_VERSION,
+      live: s(LIVE),
+      now: s(NOW),
       nPred: N_PRED,
       tags: Object.fromEntries(Object.entries(TAGS).map(([k, v]) => [k, Number(v)])),
       predicateOps: OPS,
@@ -366,6 +457,13 @@ export async function generate() {
       revocDefType: "KANON_NONREV_V2",
     },
     poseidonT4: { inputs: ["2", "0", "0"], hash: s(H([2n, 0n, 0n])) },
+    entryHashes: [
+      { leaf: 1n, issuedAt: 1n, revokedAt: LIVE },
+      { leaf: holders[0].leaf, issuedAt: BigInt(T0), revokedAt: LIVE },
+      { leaf: holders[0].leaf, issuedAt: BigInt(T0), revokedAt: BigInt(T0 + 1) },
+      { leaf: holders[1].leaf, issuedAt: BigInt(T0 + 5), revokedAt: BigInt(T0 + 5) },
+      { leaf: P - 1n, issuedAt: 2n ** 64n - 3n, revokedAt: 2n ** 64n - 2n },
+    ].map(entryCase),
     zeros: zeros.map(s),
     zeroRoot: s(zeros[DEPTH]),
     ids: {
@@ -424,49 +522,36 @@ export async function generate() {
     })),
     tree: {
       steps,
-      recurringRoot: { root: s(rootsAfterStep[3]), firstSeenAfterStep: 4, recurredAfterStep: 6, epoch: rootEpoch.get(s(rootsAfterStep[3])) },
       final: {
         root: s(finalRoot),
         revEpoch: state.revEpoch,
         nextIndex: state.nextIndex,
         revokedCount: state.revokedCount,
-        chunk0: { leaves: finalChunk.leaves.map(s), upperSiblings: finalChunk.upperSiblings.map(s) },
+        chunk0: { leaves: finalChunk.leaves.map(s), times: finalChunk.times.map(s), upperSiblings: finalChunk.upperSiblings.map(s) },
         livePaths,
+        revokedPaths,
         roots,
       },
     },
-    presentation: {
-      holderIndex,
-      leafIndex: holderIndex,
-      proofRequest,
-      requestedProof,
-      revealMask,
-      maskNum: s(maskNum),
-      masked: masked.map(s),
-      maskedHash: s(maskedHash),
-      predicateTriples: triples.map(([slot, op, thr]) => [slot, op, s(thr)]),
-      predicateHash: s(predHash),
-      revealDigest: s(revealDigest),
-      nonce,
-      tagSalt: s(tagSalt),
-      presentationTag: s(presentationTag),
-      publicSignals: [finalRoot, credDefFelt, BigInt(nonce), revealDigest, presentationTag, tagSalt].map(s),
-      wire: { placeholderProof: true, object: wireObject, json: wireJson, encoded: base64url(wireJson) },
-    },
+    presentation,
+    datedPresentation,
+    wireCases,
+    requestCases,
   };
 }
 
 const VECTOR_FILE = new URL("../test/vectors/revocation-v2.json", import.meta.url);
 
-// devProof needs the dev zkey, so contracts/circom/v2/build.sh writes it and this script carries it over.
-function existingDevProof() {
-  return existsSync(VECTOR_FILE) ? JSON.parse(readFileSync(VECTOR_FILE, "utf8")).devProof : undefined;
+// devProof needs the dev zkey, so contracts/circom/v2/build.sh writes both proofs and this script carries them over.
+function existingDevProofs() {
+  if (!existsSync(VECTOR_FILE)) return {};
+  const { devProof, datedDevProof } = JSON.parse(readFileSync(VECTOR_FILE, "utf8"));
+  return { ...(devProof ? { devProof } : {}), ...(datedDevProof ? { datedDevProof } : {}) };
 }
 
 export async function render() {
   const vectors = await generate();
-  const devProof = existingDevProof();
-  return JSON.stringify(devProof ? { ...vectors, devProof } : vectors, null, 2) + "\n";
+  return JSON.stringify({ ...vectors, ...existingDevProofs() }, null, 2) + "\n";
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

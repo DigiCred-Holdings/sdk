@@ -1,4 +1,5 @@
 import {
+  ENTRY_TAG,
   HOLDER_TAG,
   KanonRevocationError,
   LEAF_TAG,
@@ -20,6 +21,8 @@ export interface PredicateTriple {
 export interface KanonPoseidon {
   hash: PoseidonHash;
   node(left: bigint, right: bigint): bigint;
+  /** The level 0 tree value of a slot, 0 when nothing was inserted there. */
+  entry(leaf: bigint, times: bigint): bigint;
   holderCommit(lsLo: bigint, lsHi: bigint, blind: bigint): bigint;
   attrHash(attrs: readonly bigint[]): bigint;
   leaf(credDefFelt: bigint, attrs: readonly bigint[], holderCommit: bigint): bigint;
@@ -39,6 +42,7 @@ export function kanonPoseidonFrom(hash: PoseidonHash): KanonPoseidon {
   return {
     hash,
     node: (left, right) => hash([NODE_TAG, left, right]),
+    entry: (leaf, times) => (leaf === 0n ? 0n : hash([ENTRY_TAG, leaf, times])),
     holderCommit: (lsLo, lsHi, blind) => hash([HOLDER_TAG, lsLo, lsHi, blind]),
     attrHash,
     leaf: (credDefFelt, attrs, holderCommit) => hash([LEAF_TAG, credDefFelt, attrHash(attrs), holderCommit]),

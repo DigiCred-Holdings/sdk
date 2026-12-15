@@ -21,8 +21,8 @@ beforeAll(async (): Promise<void> => {
   hash = (inputs): bigint => poseidon.F.toObject(poseidon(inputs.map((v) => BigInt(v))));
 });
 
-function pathFromChunk(index: number, leaves: string[], upperSiblings: string[]): bigint[] {
-  let level: bigint[] = Array.from({ length: 256 }, (_, k) => BigInt(leaves[k] ?? "0"));
+function pathFromChunk(index: number, { leaves, times, upperSiblings }: typeof vectors.tree.final.chunk0): bigint[] {
+  let level: bigint[] = leaves.map((leaf, k) => (leaf === "0" ? 0n : hash([6, leaf, times[k]])));
   let i = index & 255;
   const path: bigint[] = [];
   for (let l = 0; l < 8; l++) {
@@ -75,34 +75,49 @@ describe("revocation-v2 vectors", () => {
     }
   });
 
-  it("rebuild every live path and the final root from chunk 0", () => {
-    const { final } = vectors.tree;
-    for (const p of final.livePaths) {
-      expect(final.chunk0.leaves[p.index]).toBe(p.leaf);
-      const path = pathFromChunk(p.index, final.chunk0.leaves, final.chunk0.upperSiblings);
-      expect(path.map(String)).toEqual(p.pathElements);
-      expect(foldPath(p.index, BigInt(p.leaf), path).toString()).toBe(final.root);
+  it("hash every entry from its leaf and dates", () => {
+    for (const e of [...vectors.entryHashes, ...vectors.tree.final.livePaths, ...vectors.tree.final.revokedPaths]) {
+      expect((BigInt(e.issuedAt) + (BigInt(e.revokedAt) << 64n)).toString()).toBe(e.times);
+      expect(hash([6, e.leaf, e.times]).toString()).toBe(e.entry);
     }
-    expect(final.chunk0.leaves[1]).toBe("0");
-    expect(final.chunk0.leaves[4]).toBe("0");
   });
 
-  it("recur the root when the last slot is revoked and re-tag it with the new epoch", () => {
-    const { steps, recurringRoot } = vectors.tree;
-    expect(steps[5].root).toBe(steps[3].root);
-    expect(recurringRoot.epoch).toBe(1);
+  it("rebuild every live and revoked path and the final root from chunk 0", () => {
+    const { final } = vectors.tree;
+    for (const p of [...final.livePaths, ...final.revokedPaths]) {
+      expect(final.chunk0.leaves[p.index]).toBe(p.leaf);
+      const path = pathFromChunk(p.index, final.chunk0);
+      expect(path.map(String)).toEqual(p.pathElements);
+      expect(foldPath(p.index, BigInt(p.entry), path).toString()).toBe(final.root);
+    }
+    expect(final.revokedPaths.map((p) => p.index)).toEqual([1, 4]);
+  });
+
+  it("never recur a root, and keep the first revoke date of a slot revoked twice", () => {
+    const { steps, final } = vectors.tree;
+    expect(new Set(steps.map((s) => s.root)).size).toBe(steps.length);
     expect(steps[6].changed).toBe(1);
+    expect(final.revokedPaths[1].revokedAt).toBe(steps[5].time.toString());
   });
 
   it("compute revealDigest and presentationTag from the presentation inputs", () => {
-    const pr = vectors.presentation;
-    const h = vectors.holders[pr.holderIndex];
-    const masked = h.attrs.map((a, i) => (pr.revealMask[i] ? a : "0"));
-    expect(masked).toEqual(pr.masked);
-    const digest = hash([5, pr.maskNum, hash(masked), hash(pr.predicateTriples.flat())]);
-    expect(digest.toString()).toBe(pr.revealDigest);
-    expect(hash([4, h.lsLo, h.lsHi, pr.nonce, pr.tagSalt]).toString()).toBe(pr.presentationTag);
-    expect(pr.publicSignals).toEqual([vectors.tree.final.root, vectors.credDefFelt.credDefFelt, pr.nonce, pr.revealDigest, pr.presentationTag, pr.tagSalt]);
-    expect(JSON.parse(Buffer.from(pr.wire.encoded, "base64url").toString("utf8"))).toEqual(pr.wire.object);
+    for (const pr of [vectors.presentation, vectors.datedPresentation]) {
+      const h = vectors.holders[pr.holderIndex];
+      const masked = h.attrs.map((a, i) => (pr.revealMask[i] ? a : "0"));
+      expect(masked).toEqual(pr.masked);
+      const digest = hash([5, pr.maskNum, hash(masked), hash(pr.predicateTriples.flat())]);
+      expect(digest.toString()).toBe(pr.revealDigest);
+      expect(hash([4, h.lsLo, h.lsHi, pr.nonce, pr.tagSalt]).toString()).toBe(pr.presentationTag);
+      expect(pr.publicSignals).toEqual([
+        vectors.tree.final.root,
+        vectors.credDefFelt.credDefFelt,
+        pr.nonce,
+        pr.revealDigest,
+        pr.presentationTag,
+        pr.tagSalt,
+        pr.asOf,
+      ]);
+      expect(JSON.parse(Buffer.from(pr.wire.encoded, "base64url").toString("utf8"))).toEqual(pr.wire.object);
+    }
   });
 });

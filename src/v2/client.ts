@@ -72,7 +72,7 @@ import {
 import { credDefKey } from "./revocation/encoding";
 import type { BlockHead, LeafInsertedLog, ReadAt, RevocationRegistryState } from "./revocation/holder";
 import type { InsertLeavesResult, RevokeIndicesResult } from "./revocation/issuer";
-import type { RevocationChunk } from "./revocation/tree";
+import type { RevocationChunk, RevocationEntry } from "./revocation/tree";
 import type { NonRevocationProofInput } from "./revocation/verifier";
 
 export const KANON_V2_ABIS = {
@@ -1081,10 +1081,11 @@ export class KanonV2Client {
 
   async getRevocationChunk(credDefId: string, chunkIndex: number, blockTag?: number): Promise<RevocationChunk> {
     return this.readRevocation(credDefId, async (r, k) => {
-      const [leaves, upperSiblings, root, revEpoch, nextIndex] = (await r.chunk(k.org, k.credDef, chunkIndex, { blockTag })) as Result;
+      const [leaves, times, upperSiblings, root, revEpoch, nextIndex] = (await r.chunk(k.org, k.credDef, chunkIndex, { blockTag })) as Result;
       return {
         chunkIndex,
         leaves: [...(leaves as Result)].map((v) => BigInt(v as bigint)),
+        times: [...(times as Result)].map((v) => BigInt(v as bigint)),
         upperSiblings: [...(upperSiblings as Result)].map((v) => BigInt(v as bigint)),
         root: BigInt(root as bigint),
         revEpoch: num(revEpoch),
@@ -1093,8 +1094,12 @@ export class KanonV2Client {
     });
   }
 
-  async getRevocationLeaf(credDefId: string, index: number, blockTag?: number): Promise<bigint> {
-    return this.readRevocation(credDefId, async (r, k) => BigInt((await r.leafAt(k.org, k.credDef, index, { blockTag })) as bigint));
+  /** Issuer side only. A wallet reads the whole chunk, because this shows the rpc the exact index. */
+  async getRevocationEntry(credDefId: string, index: number, blockTag?: number): Promise<RevocationEntry> {
+    return this.readRevocation(credDefId, async (r, k) => {
+      const [leaf, issuedAt, revokedAt] = (await r.entryAt(k.org, k.credDef, index, { blockTag })) as Result;
+      return { leaf: BigInt(leaf as bigint), issuedAt: BigInt(issuedAt as bigint), revokedAt: BigInt(revokedAt as bigint) };
+    });
   }
 
   async isRevocationRootAcceptable(credDefId: string, root: bigint, blockTag?: number): Promise<boolean> {
@@ -1116,12 +1121,28 @@ export class KanonV2Client {
 
   /** `eth_call` to `verifyNonRevocation`. credDefFelt is derived by the contract. */
   async verifyNonRevocation(credDefId: string, proof: NonRevocationProofInput, at?: ReadAt): Promise<VerifyResultName> {
+    return this.checkNonRevocation(credDefId, "verifyNonRevocation", [], proof, at);
+  }
+
+  /** `eth_call` to `verifyNonRevocationAt`, `asOf` in unix seconds. */
+  async verifyNonRevocationAt(credDefId: string, asOf: bigint, proof: NonRevocationProofInput, at?: ReadAt): Promise<VerifyResultName> {
+    return this.checkNonRevocation(credDefId, "verifyNonRevocationAt", [asOf], proof, at);
+  }
+
+  private async checkNonRevocation(
+    credDefId: string,
+    method: "verifyNonRevocation" | "verifyNonRevocationAt",
+    asOf: bigint[],
+    proof: NonRevocationProofInput,
+    at?: ReadAt,
+  ): Promise<VerifyResultName> {
     const blockTag = blockTagOf(at);
     return this.readRevocation(credDefId, async (r, k) => {
       const out = Number(
-        (await r.verifyNonRevocation(
+        (await r[method](
           k.org,
           k.credDef,
+          ...asOf,
           {
             proof: proof.proof.map(BigInt),
             root: proof.root,

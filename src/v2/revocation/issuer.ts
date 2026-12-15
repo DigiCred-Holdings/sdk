@@ -118,7 +118,7 @@ export class KanonRevocationIssuer {
     }
   }
 
-  /** Revokes in chunks of MAX_REVOKE. Safe to retry, the contract skips indices that are already 0. */
+  /** Revokes in chunks of MAX_REVOKE. Safe to retry, the contract skips revoked indices and keeps their first date. */
   async revoke(indices: readonly number[]): Promise<RevokeIndicesResult[]> {
     const unique = [...new Set(indices)];
     const out: RevokeIndicesResult[] = [];

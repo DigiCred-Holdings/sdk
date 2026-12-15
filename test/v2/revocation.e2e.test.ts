@@ -9,10 +9,13 @@ import {
   type AnonCredsProofRequestLike,
   type HolderSecret,
   type KanonPoseidon,
+  LIVE,
+  NOW,
   KanonRevocationIssuer,
   KanonV2Client,
   KanonV2Error,
   type NonRevocationPresentation,
+  type SyncedCredential,
   SnarkjsKanonProver,
   activationStartBlock,
   assertCircuitMatchesVerifier,
@@ -25,6 +28,7 @@ import {
   loadKanonPoseidon,
   nodeFileLoader,
   pinnedCircuit,
+  prepareNonRevocationRequest,
   subProofStatement,
   syncCredential,
   terminateSnarkjs,
@@ -90,12 +94,13 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
     await provider.send("evm_mine", []);
   }
 
-  function proofRequest(nonce: string): AnonCredsProofRequestLike {
+  function proofRequest(nonce: string, asOf: bigint = NOW): AnonCredsProofRequestLike {
     const pr = structuredClone(vectors.presentation.proofRequest) as AnonCredsProofRequestLike;
     pr.nonce = nonce;
     const all: { restrictions?: unknown[] }[] = [...Object.values(pr.requested_attributes), ...Object.values(pr.requested_predicates ?? {})];
     for (const r of all) if (r.restrictions !== undefined) r.restrictions = [{ cred_def_id: credDefId }];
-    return pr;
+    delete (pr.requested_attributes as Record<string, unknown>).kanon_nonrev;
+    return prepareNonRevocationRequest(pr, { asOf, nowSeconds: () => Number.MAX_SAFE_INTEGER });
   }
 
   /** The requested_proof a CL presentation of `h` would carry for the vector proof request. */
@@ -113,11 +118,27 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
     };
   }
 
-  async function prove(h: Holder, nonce: string, secretOf: Holder = h, indexOf: Holder = h): Promise<NonRevocationPresentation> {
-    const synced = await syncCredential(reader, poseidon, { credDefId, leafIndex: indexOf.index, leaf: indexOf.leaf });
+  interface ProveOptions {
+    asOf?: bigint;
+    secretOf?: Holder;
+    indexOf?: Holder;
+    /** Tree state to prove from, changed or kept back by a dishonest holder. Default is a fresh sync. */
+    from?: SyncedCredential;
+    allowRevoked?: boolean;
+  }
+
+  const sync = (h: Holder): Promise<SyncedCredential> => syncCredential(reader, poseidon, { credDefId, leafIndex: h.index, leaf: h.leaf });
+
+  async function prove(
+    h: Holder,
+    nonce: string,
+    { asOf = NOW, secretOf = h, indexOf = h, from, allowRevoked }: ProveOptions = {},
+  ): Promise<NonRevocationPresentation> {
+    const synced = from ?? (await sync(indexOf));
     const st = subProofStatement(proofRequest(nonce), clPresentation(h.vector, "").requested_proof, 0);
     return createNonRevocationPresentation(prover, poseidon, {
       nonce,
+      asOf,
       credentials: [
         {
           credDefId,
@@ -127,6 +148,10 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
           leafIndex: indexOf.index,
           root: synced.root,
           path: synced.path,
+          issuedAt: synced.issuedAt,
+          revokedAt: synced.revokedAt,
+          blockTimestamp: synced.blockTimestamp,
+          allowRevoked,
           referents: st.referents,
           revealed: st.revealed.map((r) => r.name),
           predicates: st.predicates,
@@ -135,9 +160,9 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
     });
   }
 
-  async function verify(nonce: string, presenter: VectorHolder, encoded: string, nowSeconds?: () => number): Promise<string> {
+  async function verify(nonce: string, presenter: VectorHolder, encoded: string, nowSeconds?: () => number, asOf: bigint = NOW): Promise<string> {
     if (nowSeconds === undefined) await mine();
-    const r = await verifyNonRevocationPresentation(reader, poseidon, proofRequest(nonce), clPresentation(presenter, encoded), {
+    const r = await verifyNonRevocationPresentation(reader, poseidon, proofRequest(nonce, asOf), clPresentation(presenter, encoded), {
       nowSeconds,
     });
     return r.ok ? "OK" : r.reason;
@@ -212,7 +237,7 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
     }
     expect(holders.B.index).toBe(1);
     const state = await reader.getRevocationRegistryState(credDefId);
-    expect(state).toMatchObject({ exists: true, nextIndex: 3, revEpoch: 0, circuit: 1 });
+    expect(state).toMatchObject({ exists: true, nextIndex: 3, revEpoch: 0, circuit: 2 });
   });
 
   let aProof: NonRevocationPresentation;
@@ -234,6 +259,40 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
     expect(await verify(nonce(), holders.B.vector, bProof.encoded)).toBe("kanon_rev_invalid");
   });
 
+  let aBeforeRevoke: SyncedCredential;
+
+  it("dated: a live credential proves a past moment, and the proof fits no other moment and no request for now", async () => {
+    await mine();
+    const synced = await sync(holders.A);
+    aBeforeRevoke = synced;
+    expect(synced.revokedAt).toBe(LIVE);
+    const n = nonce();
+    const asOf = synced.issuedAt;
+    const dated = await prove(holders.A, n, { asOf });
+    const result = (at: bigint): Promise<string> => verify(n, holders.A.vector, dated.encoded, undefined, at);
+    expect(await result(asOf)).toBe("OK");
+    expect(await result(asOf + 1n)).toBe("kanon_rev_invalid");
+    expect(await result(NOW)).toBe("kanon_rev_invalid");
+    expect(await verify(aNonce, holders.A.vector, aProof.encoded, undefined, asOf)).toBe("kanon_rev_invalid");
+  });
+
+  it("dated: refuses a moment before the issue and one that is not before the synced block", async () => {
+    const synced = await sync(holders.A);
+    await expect(prove(holders.A, nonce(), { asOf: synced.issuedAt - 1n })).rejects.toMatchObject({ code: "not_issued_yet" });
+    await expect(prove(holders.A, nonce(), { from: synced, asOf: BigInt(synced.blockTimestamp) })).rejects.toMatchObject({ code: "as_of_in_future" });
+    const asOf = synced.issuedAt - 1n;
+    await expect(prove(holders.A, nonce(), { asOf, from: { ...synced, issuedAt: asOf } })).rejects.toMatchObject({ code: "witnessFailed" });
+  });
+
+  it("dated: the registry refuses a moment that is not before its block", async () => {
+    const n = nonce();
+    const asOf = (await sync(holders.A)).issuedAt;
+    const dated = await prove(holders.A, n, { asOf });
+    const later = BigInt((await reader.getLatestBlock()).timestamp) + 100_000n;
+    const r = await verifyNonRevocationPresentation(reader, poseidon, proofRequest(n, later), clPresentation(holders.A.vector, dated.encoded), { staleRetryMs: 0 });
+    expect(r).toMatchObject({ ok: false, reason: "kanon_rev_as_of" });
+  });
+
   it("refuses an rpc head older than 30 s", async () => {
     await mine();
     const head = await reader.getLatestBlock();
@@ -245,14 +304,27 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
     const issuer = new KanonRevocationIssuer(issuerClient, credDefId);
     const [result] = await issuer.revoke([holders.A.index]);
     expect(result.changed).toBe(1);
-    expect(await reader.getRevocationLeaf(credDefId, holders.A.index)).toBe(0n);
+    const entry = await reader.getRevocationEntry(credDefId, holders.A.index);
+    expect(entry).toMatchObject({ leaf: holders.A.leaf, issuedAt: aBeforeRevoke.issuedAt });
+    expect(entry.revokedAt).toBe(BigInt((await reader.getRevocationRegistryState(credDefId)).revEpochStartedAt));
 
     expect(await verify(aNonce, holders.A.vector, aProof.encoded)).toBe("OK");
     expect(await verify(bNonce, holders.B.vector, bProof.encoded)).toBe("OK");
 
-    const synced = await syncCredential(reader, poseidon, { credDefId, leafIndex: holders.A.index, leaf: holders.A.leaf });
-    expect(synced.revoked).toBe(true);
-    await expect(prove(holders.A, nonce())).rejects.toMatchObject({ code: "witnessFailed" });
+    const synced = await sync(holders.A);
+    expect(synced).toMatchObject({ revoked: true, revokedAt: entry.revokedAt });
+    await expect(prove(holders.A, nonce())).rejects.toMatchObject({ code: "credential_revoked", revokedAt: entry.revokedAt });
+    await expect(prove(holders.A, nonce(), { from: { ...synced, revokedAt: LIVE } })).rejects.toMatchObject({ code: "witnessFailed" });
+
+    // A holder that keeps the root from before the revoke can't use the grace for a moment at or after the revoke.
+    for (const asOf of [entry.revokedAt, entry.revokedAt + 1n]) {
+      const n = nonce();
+      const forged = await prove(holders.A, n, { asOf, from: { ...aBeforeRevoke, blockTimestamp: Number(asOf) + 1 } });
+      await increaseTime(provider, 2);
+      await mine();
+      const r = await verifyNonRevocationPresentation(reader, poseidon, proofRequest(n, asOf), clPresentation(holders.A.vector, forged.encoded), { staleRetryMs: 0 });
+      expect(r).toMatchObject({ ok: false, reason: "kanon_rev_stale" });
+    }
 
     const { value } = await (async () => {
       const r = await reader.getCredentialDefinition(credDefId);
@@ -270,8 +342,30 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
     expect(await verify(fresh, holders.B.vector, again.encoded)).toBe("OK");
   });
 
+  it("dated: a revoked credential still proves every moment before its revoke, and none at or after it", async () => {
+    const { issuedAt, revokedAt } = await sync(holders.A);
+    for (const asOf of [issuedAt, revokedAt - 1n]) {
+      const n = nonce();
+      const dated = await prove(holders.A, n, { asOf });
+      expect(await verify(n, holders.A.vector, dated.encoded, undefined, asOf)).toBe("OK");
+      expect(await verify(n, holders.A.vector, dated.encoded, undefined, revokedAt)).toBe("kanon_rev_invalid");
+      expect(await verify(n, holders.A.vector, dated.encoded)).toBe("kanon_rev_invalid");
+    }
+    for (const asOf of [revokedAt, revokedAt + 1n]) {
+      await expect(prove(holders.A, nonce(), { asOf })).rejects.toMatchObject({ code: "credential_revoked", revokedAt });
+      await expect(prove(holders.A, nonce(), { asOf, from: { ...(await sync(holders.A)), revokedAt: LIVE } })).rejects.toMatchObject({ code: "witnessFailed" });
+    }
+  });
+
+  it("sharing a revoked credential on purpose is kanon_revoked", async () => {
+    const n = nonce();
+    const shared = await prove(holders.A, n, { allowRevoked: true });
+    expect(shared.wire.entries[0]).toMatchObject({ credDefId, revoked: true });
+    expect(await verify(n, holders.A.vector, shared.encoded)).toBe("kanon_revoked");
+  });
+
   it("binding attack: revoked A cannot prove with B's leaf and path, and B's material passes only as B", async () => {
-    await expect(prove(holders.A, nonce(), holders.A, holders.B)).rejects.toMatchObject({ code: "witnessFailed" });
+    await expect(prove(holders.A, nonce(), { indexOf: holders.B })).rejects.toMatchObject({ code: "witnessFailed" });
     const n = nonce();
     const borrowed = await prove(holders.B, n);
     expect(await verify(n, holders.A.vector, borrowed.encoded)).toBe("kanon_rev_invalid");
@@ -289,8 +383,8 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
       const next = issuer.enqueue(randomLeaf());
       const results = await Promise.allSettled([issuer.flush(), issuer.revoke([index]), sameKey.insertRevocationLeaves(credDefId, [randomLeaf()])]);
       expect(results.map((r) => (r.status === "rejected" ? String(r.reason) : r.status))).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
-      expect(await reader.getRevocationLeaf(credDefId, index)).toBe(0n);
-      expect(await reader.getRevocationLeaf(credDefId, await next)).not.toBe(0n);
+      expect((await reader.getRevocationEntry(credDefId, index)).revokedAt).not.toBe(LIVE);
+      expect((await reader.getRevocationEntry(credDefId, await next)).revokedAt).toBe(LIVE);
     }
   });
 
@@ -314,6 +408,7 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
         }
         return reader.getLatestBlock();
       },
+      verifyNonRevocationAt: (id: string, asOf: bigint, p: Parameters<KanonV2Client["verifyNonRevocation"]>[1]) => reader.verifyNonRevocationAt(id, asOf, p),
       verifyNonRevocation: (id: string, p: Parameters<KanonV2Client["verifyNonRevocation"]>[1], at?: Parameters<KanonV2Client["verifyNonRevocation"]>[2]) => {
         blockTags.push(typeof at === "object" ? at.number : (at as number));
         return reader.verifyNonRevocation(id, p, at);
@@ -357,7 +452,7 @@ describe.skipIf(deploymentPath === undefined || !HAVE_ARTIFACTS)("KNR-2 end to e
       expect(err).toBeInstanceOf(KanonV2Error);
       expect((err as KanonV2Error).code).toBe("enforcedPause");
       expect((await issuerClient.revokeRevocationIndices(credDefId, [holders.C.index])).changed).toBe(1);
-      expect(await reader.getRevocationLeaf(credDefId, holders.C.index)).toBe(0n);
+      expect((await reader.getRevocationEntry(credDefId, holders.C.index)).revokedAt).not.toBe(LIVE);
     } finally {
       await (await pauser.unpause()).wait();
     }

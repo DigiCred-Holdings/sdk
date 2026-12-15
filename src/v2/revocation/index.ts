@@ -5,6 +5,7 @@ export * from "./holder";
 export * from "./issuer";
 export * from "./poseidon";
 export * from "./prover";
+export * from "./request";
 export * from "./tree";
 export * from "./verifier";
 export * from "./wire";

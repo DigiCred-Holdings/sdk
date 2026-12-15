@@ -10,9 +10,13 @@ export interface KanonCircuitInput {
   revealDigest: bigint;
   presentationTag: bigint;
   tagSalt: bigint;
+  /** `NOW`, or the unix seconds of a dated request. */
+  asOf: bigint;
   lsLo: bigint;
   lsHi: bigint;
   blind: bigint;
+  issuedAt: bigint;
+  revokedAt: bigint;
   attrs: bigint[];
   revealMask: number[];
   predIndex: number[];
@@ -56,7 +60,7 @@ export interface SnarkjsProverOptions {
 }
 
 export function publicSignalsOf(input: KanonCircuitInput): string[] {
-  return [input.root, input.credDefFelt, input.nonce, input.revealDigest, input.presentationTag, input.tagSalt].map(String);
+  return [input.root, input.credDefFelt, input.nonce, input.revealDigest, input.presentationTag, input.tagSalt, input.asOf].map(String);
 }
 
 export function toSolidityProof(proof: SnarkjsProof): string[] {
@@ -78,9 +82,12 @@ function witnessInput(input: KanonCircuitInput): Record<string, unknown> {
     revealDigest: s(input.revealDigest),
     presentationTag: s(input.presentationTag),
     tagSalt: s(input.tagSalt),
+    asOf: s(input.asOf),
     lsLo: s(input.lsLo),
     lsHi: s(input.lsHi),
     blind: s(input.blind),
+    issuedAt: s(input.issuedAt),
+    revokedAt: s(input.revokedAt),
     attrs: input.attrs.map(s),
     revealMask: input.revealMask.map(s),
     predIndex: input.predIndex.map(s),

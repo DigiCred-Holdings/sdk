@@ -6,19 +6,28 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
+  type AnonCredsProofRequestLike,
   BN254_P,
   type BlockHead,
+  type HolderCredentialProofInput,
   type InsertLeavesResult,
   KANON_PINNED_CIRCUITS,
   type KanonPinnedCircuit,
   type KanonIssuerWriter,
+  type KanonCircuitInput,
   type KanonHolderReader,
   type KanonPoseidon,
+  type KanonProver,
   type KanonVerifierReader,
   KanonRevocationError,
   KanonRevocationIssuer,
   KanonV2Error,
+  LIVE,
   type LeafInsertedLog,
+  MAX_INSERT,
+  NOW,
+  type NonRevocationRequestLike,
+  type NonRevocationPresentation,
   type NonRevocationProofInput,
   type ReadAt,
   type RevocationChunk,
@@ -27,6 +36,7 @@ import {
   type Ver002Options,
   type VerifyResultName,
   attributeFelts,
+  assertLiveAt,
   attributeSlots,
   commitmentFromEntropy,
   createHolderCommitment,
@@ -35,15 +45,21 @@ import {
   credDefFeltOf,
   decodeNonRevocationWire,
   encodeNonRevocationWire,
+  entryDates,
   feltFromEncoded,
   findLeafIndex,
   issuerLeaf,
   loadKanonPoseidon,
   mapPredicate,
   nodeFileLoader,
+  nonRevocationAsOf,
   normalizeAttrName,
+  pastDateCredDefs,
   pathFromChunk,
   pinnedCircuit,
+  prepareNonRevocationRequest,
+  publicSignalsOf,
+  refusePastDate,
   revealStatement,
   rootFromPath,
   subProofStatement,
@@ -72,19 +88,21 @@ function encodedOf(holder: (typeof vectors.holders)[number]): Record<string, str
   return Object.fromEntries(Object.entries(holder.values).map(([k, v]) => [k, v.encoded]));
 }
 
-function chunkFrom(c: { leaves: string[]; upperSiblings: string[] }, root: string, revEpoch: number, nextIndex: number): RevocationChunk {
-  const leaves = Array.from({ length: 256 }, (_, i) => BigInt(c.leaves[i] ?? "0"));
-  return { chunkIndex: 0, leaves, upperSiblings: c.upperSiblings.map(BigInt), root: BigInt(root), revEpoch, nextIndex };
+function chunkFrom(c: { leaves: string[]; times: string[]; upperSiblings: string[] }, root: string, revEpoch: number, nextIndex: number): RevocationChunk {
+  const fill = (values: string[]): bigint[] => Array.from({ length: 256 }, (_, i) => BigInt(values[i] ?? "0"));
+  return { chunkIndex: 0, leaves: fill(c.leaves), times: fill(c.times), upperSiblings: c.upperSiblings.map(BigInt), root: BigInt(root), revEpoch, nextIndex };
 }
 
 const finalChunk = (): RevocationChunk =>
   chunkFrom(vectors.tree.final.chunk0, vectors.tree.final.root, vectors.tree.final.revEpoch, vectors.tree.final.nextIndex);
 
-function presentationFor(kanonNonrev: string | undefined): {
+function presentationFor(
+  kanonNonrev: string | undefined,
+  pr: typeof vectors.presentation = vectors.presentation,
+): {
   proofRequest: typeof vectors.presentation.proofRequest;
   presentation: Parameters<typeof verifyNonRevocationPresentation>[3];
 } {
-  const pr = vectors.presentation;
   return {
     proofRequest: structuredClone(pr.proofRequest),
     presentation: {
@@ -97,8 +115,15 @@ function presentationFor(kanonNonrev: string | undefined): {
   };
 }
 
+function proofOf(p: NonRevocationPresentation): string[] {
+  const [entry] = p.wire.entries;
+  if ("revoked" in entry) throw new Error("expected a proof entry");
+  return entry.proof;
+}
+
 class MockVerifierReader implements KanonVerifierReader {
   calls: NonRevocationProofInput[] = [];
+  asOfs: bigint[] = [];
   revRegId: string | null = vectors.ids.revRegDefId;
   head: BlockHead = { number: 100, timestamp: 1_000 };
   result: VerifyResultName | undefined;
@@ -123,17 +148,30 @@ class MockVerifierReader implements KanonVerifierReader {
     expect(at).toBe(this.head);
     if (this.result !== undefined) return this.result;
     const pr = vectors.presentation;
-    const ok =
+    return this.matches(p, pr) ? "OK" : "PROOF_INVALID";
+  }
+
+  async verifyNonRevocationAt(_credDefId: string, asOf: bigint, p: NonRevocationProofInput, at?: ReadAt): Promise<VerifyResultName> {
+    this.calls.push(p);
+    this.asOfs.push(asOf);
+    expect(at).toBe(this.head);
+    if (this.result !== undefined) return this.result;
+    const pr = vectors.datedPresentation;
+    return asOf.toString() === pr.asOf && this.matches(p, pr) ? "OK" : "PROOF_INVALID";
+  }
+
+  private matches(p: NonRevocationProofInput, pr: typeof vectors.presentation): boolean {
+    return (
       p.root.toString() === vectors.tree.final.root &&
       p.nonce.toString() === pr.nonce &&
       p.revealDigest.toString() === pr.revealDigest &&
       p.presentationTag.toString() === pr.presentationTag &&
-      p.tagSalt.toString() === pr.tagSalt;
-    return ok ? "OK" : "PROOF_INVALID";
+      p.tagSalt.toString() === pr.tagSalt
+    );
   }
 }
 
-const NOW = (): number => 1_010;
+const AT_1010 = (): number => 1_010;
 
 describe("KNR-2 encoding against the vectors", () => {
   it("rebuilds the zero hashes and pins p", () => {
@@ -211,24 +249,35 @@ describe("KNR-2 encoding against the vectors", () => {
     expect(() => issuerLeaf(poseidon, { ...base, encodedValues: missing, entropy: h.entropy })).toThrow(/gpa/);
   });
 
-  it("rebuilds every live path from chunk 0 and rejects a chunk that does not hash to its root", () => {
+  it("hashes entries from the leaf and the packed dates", () => {
+    for (const e of vectors.entryHashes) {
+      expect(poseidon.entry(BigInt(e.leaf), BigInt(e.times)).toString()).toBe(e.entry);
+      expect(entryDates(BigInt(e.times))).toEqual({ issuedAt: BigInt(e.issuedAt), revokedAt: BigInt(e.revokedAt) });
+    }
+    expect(poseidon.entry(0n, 0n)).toBe(0n);
+  });
+
+  it("rebuilds every live and revoked path from chunk 0 and rejects a chunk that does not hash to its root", () => {
     const chunk = finalChunk();
-    for (const p of vectors.tree.final.livePaths) {
+    for (const p of [...vectors.tree.final.livePaths, ...vectors.tree.final.revokedPaths]) {
       const path = pathFromChunk(poseidon, p.index, chunk);
       expect(path.map(String)).toEqual(p.pathElements);
-      expect(rootFromPath(poseidon, p.index, BigInt(p.leaf), path).toString()).toBe(vectors.tree.final.root);
+      expect(rootFromPath(poseidon, p.index, BigInt(p.entry), path).toString()).toBe(vectors.tree.final.root);
       expect(verifiedPath(poseidon, p.index, chunk).map(String)).toEqual(p.pathElements);
     }
     const tampered = { ...chunk, leaves: [...chunk.leaves] };
     tampered.leaves[1] = 7n;
     expect(() => verifiedPath(poseidon, 0, tampered)).toThrow(expect.objectContaining({ code: "pathMismatch" }));
+    const unrevoked = { ...chunk, times: [...chunk.times] };
+    unrevoked.times[1] = entryDates(chunk.times[1]).issuedAt + (LIVE << 64n);
+    expect(() => verifiedPath(poseidon, 1, unrevoked)).toThrow(expect.objectContaining({ code: "pathMismatch" }));
     expect(() => pathFromChunk(poseidon, 256, chunk)).toThrow(expect.objectContaining({ code: "wrongChunk" }));
   });
 
-  it("matches the root after every scripted step, including the recurring root", () => {
+  it("matches the root after every scripted step", () => {
     for (const st of vectors.tree.steps) {
       const chunk = chunkFrom(st.chunk0, st.root, st.revEpoch, st.nextIndex);
-      expect(rootFromPath(poseidon, 0, chunk.leaves[0], pathFromChunk(poseidon, 0, chunk)).toString()).toBe(st.root);
+      expect(rootFromPath(poseidon, 0, poseidon.entry(chunk.leaves[0], chunk.times[0]), pathFromChunk(poseidon, 0, chunk)).toString()).toBe(st.root);
     }
   });
 
@@ -262,17 +311,22 @@ describe("KNR-2 encoding against the vectors", () => {
 });
 
 describe("KNR-2 wire", () => {
-  it("encodes the vector wire byte for byte and round trips", () => {
-    const w = vectors.presentation.wire;
-    expect(encodeNonRevocationWire(w.object as Parameters<typeof encodeNonRevocationWire>[0])).toBe(w.encoded);
-    expect(decodeNonRevocationWire(w.encoded)).toEqual(w.object);
+  it("encodes the vector wires byte for byte and round trips", () => {
+    for (const w of [vectors.presentation.wire, vectors.datedPresentation.wire, vectors.wireCases.revoked]) {
+      expect(encodeNonRevocationWire(w.object as Parameters<typeof encodeNonRevocationWire>[0])).toBe(w.encoded);
+      expect(decodeNonRevocationWire(w.encoded)).toEqual(w.object);
+    }
+  });
+
+  it.each(vectors.wireCases.invalid)("refuses the vector wire: $why", ({ encoded }) => {
+    expect(() => decodeNonRevocationWire(encoded)).toThrow(expect.objectContaining({ code: "malformedWire" }));
   });
 
   it("rejects malformed values", () => {
     const enc = (o: unknown): string => Buffer.from(JSON.stringify(o)).toString("base64url");
     const good = vectors.presentation.wire.object;
     const bad: unknown[] = [
-      { ...good, v: 2 },
+      { ...good, v: "2" },
       { ...good, entries: [] },
       { ...good, tagSalt: 5 },
       { ...good, tagSalt: "01" },
@@ -289,25 +343,303 @@ describe("KNR-2 wire", () => {
   });
 });
 
+describe("kanon_nonrev request grammar", () => {
+  const request = (attribute: unknown, extra: Record<string, unknown> = {}): NonRevocationRequestLike =>
+    ({ requested_attributes: { kanon_nonrev: attribute, ...extra } }) as NonRevocationRequestLike;
+  const nowSeconds = (): number => 2_000_000_900;
+  const bare: AnonCredsProofRequestLike = { nonce: "1", requested_attributes: {} };
+
+  it.each(vectors.requestCases.valid)("reads $name and writes it back", ({ name, asOf }) => {
+    const want = asOf === null ? NOW : BigInt(asOf);
+    expect(nonRevocationAsOf(request({ name }))).toBe(want);
+    expect(nonRevocationAsOf(request({ name, restrictions: [] }))).toBe(want);
+    const later = { nowSeconds: (): number => 1_000_000_000_000 };
+    const prepared = prepareNonRevocationRequest(bare, { ...later, ...(asOf === null ? {} : { asOf: BigInt(asOf) }) });
+    expect(prepared).toEqual({ nonce: "1", requested_attributes: { kanon_nonrev: { name } } });
+  });
+
+  it.each(vectors.requestCases.invalidNames)("refuses the name %j", (name) => {
+    expect(() => nonRevocationAsOf(request({ name }))).toThrow(expect.objectContaining({ code: "invalidRequest" }));
+  });
+
+  it("refuses any other key on the referent and a kanon_nonrev name anywhere else", () => {
+    const name = "kanon_nonrev";
+    const bad: NonRevocationRequestLike[] = [
+      request({ name, restrictions: [{ cred_def_id: CRED_DEF_ID }] }),
+      request({ name, non_revoked: { to: 1 } }),
+      request({ name, names: ["degree"] }),
+      request({ names: [name] }),
+      request({ name, extra: 1 }),
+      request({ name }, { other: { name: "kanon_nonrev_at:1" } }),
+      request({ name }, { other: { names: ["degree", "Kanon_ nonrev"] } }),
+      { requested_attributes: { other: { name } } },
+      { requested_attributes: {}, requested_predicates: { p: { name: "kanon_nonrev", p_type: ">=", p_value: 1 } } },
+    ];
+    for (const r of bad) expect(() => nonRevocationAsOf(r), JSON.stringify(r)).toThrow(expect.objectContaining({ code: "invalidRequest" }));
+    expect(nonRevocationAsOf({ requested_attributes: { other: { name: "kanon" } } })).toBeUndefined();
+    expect(nonRevocationAsOf({})).toBeUndefined();
+  });
+
+  it("prepares a request once, refuses another moment, and refuses a date that is not in the past", () => {
+    const asOf = 2_000_000_650n;
+    const dated = prepareNonRevocationRequest(bare, { asOf, nowSeconds });
+    expect(prepareNonRevocationRequest(dated, { asOf, nowSeconds })).toEqual(dated);
+    const now = prepareNonRevocationRequest(bare);
+    for (const attempt of [
+      () => prepareNonRevocationRequest(dated, { nowSeconds }),
+      () => prepareNonRevocationRequest(dated, { asOf: asOf + 1n, nowSeconds }),
+      () => prepareNonRevocationRequest(now, { asOf, nowSeconds }),
+      () => prepareNonRevocationRequest({}, { asOf: 0n, nowSeconds }),
+      () => prepareNonRevocationRequest({}, { asOf: -1n, nowSeconds }),
+      () => prepareNonRevocationRequest({}, { asOf: 10n ** 12n, nowSeconds }),
+    ]) {
+      expect(attempt).toThrow(expect.objectContaining({ code: "invalidRequest" }));
+    }
+    for (const late of [2_000_000_900n, 2_000_000_901n]) {
+      expect(() => prepareNonRevocationRequest({}, { asOf: late, nowSeconds })).toThrow(expect.objectContaining({ code: "as_of_in_future" }));
+    }
+    expect(nonRevocationAsOf(prepareNonRevocationRequest({}, { asOf: 2_000_000_899n, nowSeconds }))).toBe(2_000_000_899n);
+  });
+
+  it("refuses a past non_revoked on a did:kanon item in both modes, and finds it on presented cred defs", () => {
+    const kanon = { name: "degree", restrictions: [{ cred_def_id: CRED_DEF_ID }] };
+    const other = { name: "degree", restrictions: [{ cred_def_id: "did:indy:sovrin:abc/anoncreds/v0/CLAIM_DEF/1/t" }] };
+    const now = nowSeconds();
+    const past = { to: now - 61 };
+    const recent = { to: now - 60 };
+    for (const r of [
+      { requested_attributes: { a: kanon }, non_revoked: past },
+      { requested_attributes: { a: { ...kanon, non_revoked: past } }, non_revoked: recent },
+    ]) {
+      expect(() => refusePastDate(r, now)).toThrow(expect.objectContaining({ code: "invalidRequest" }));
+      expect(() => prepareNonRevocationRequest(r, { nowSeconds })).toThrow(/past non_revoked/);
+      expect(() => prepareNonRevocationRequest(r, { asOf: 5n, nowSeconds })).toThrow(/past non_revoked/);
+    }
+    refusePastDate({ requested_attributes: { a: kanon }, non_revoked: recent }, now);
+    refusePastDate({ requested_attributes: { a: { ...kanon, non_revoked: recent } }, non_revoked: past }, now);
+    refusePastDate({ requested_attributes: { a: other }, non_revoked: past }, now);
+
+    const presentation = { requested_proof: { unrevealed_attrs: { a: { sub_proof_index: 0 } } }, identifiers: [{ schema_id: "s", cred_def_id: CRED_DEF_ID }] };
+    expect(pastDateCredDefs({ requested_attributes: { a: { name: "degree" } }, non_revoked: past }, presentation, now)).toEqual([CRED_DEF_ID]);
+    expect(pastDateCredDefs({ requested_attributes: { a: { name: "degree" } }, non_revoked: recent }, presentation, now)).toEqual([]);
+  });
+});
+
+describe("holder date checks", () => {
+  const entry = vectors.tree.final.revokedPaths[0];
+  const holder = vectors.holders[1];
+  const asOf = BigInt(vectors.datedPresentation.asOf);
+  const synced = { issuedAt: BigInt(entry.issuedAt), revokedAt: BigInt(entry.revokedAt), blockTimestamp: 2_000_000_900 };
+  const credential = (extra: Partial<HolderCredentialProofInput> = {}): HolderCredentialProofInput => ({
+    credDefId: CRED_DEF_ID,
+    attrNames: ATTR_NAMES,
+    encodedValues: encodedOf(holder),
+    secret: { lsLo: BigInt(holder.lsLo), lsHi: BigInt(holder.lsHi), blind: BigInt(holder.blind) },
+    leafIndex: entry.index,
+    root: BigInt(vectors.tree.final.root),
+    path: entry.pathElements.map(BigInt),
+    ...synced,
+    referents: ["attr1_referent", "attr2_referent", "pred1_referent", "pred2_referent"],
+    revealed: ["degree"],
+    predicates: [],
+    ...extra,
+  });
+
+  class CapturingProver implements KanonProver {
+    inputs: KanonCircuitInput[] = [];
+
+    async prove(input: KanonCircuitInput): Promise<{ proof: string[]; publicSignals: string[] }> {
+      this.inputs.push(input);
+      return { proof: ["1", "2", "3", "4", "5", "6", "7", "8"], publicSignals: [] };
+    }
+  }
+
+  it("passes from the issue second up to the second before the revoke, and names every other case", () => {
+    assertLiveAt(synced, synced.issuedAt, CRED_DEF_ID);
+    assertLiveAt(synced, synced.revokedAt - 1n, CRED_DEF_ID);
+    assertLiveAt({ ...synced, revokedAt: LIVE }, NOW, CRED_DEF_ID);
+    assertLiveAt({ ...synced, revokedAt: LIVE }, 2_000_000_899n, CRED_DEF_ID);
+    const codeOf = (at: bigint, dates = synced): unknown => {
+      try {
+        assertLiveAt(dates, at, CRED_DEF_ID);
+        return undefined;
+      } catch (e) {
+        return e;
+      }
+    };
+    expect(codeOf(synced.issuedAt - 1n)).toMatchObject({ code: "not_issued_yet" });
+    expect(codeOf(synced.revokedAt)).toMatchObject({ code: "credential_revoked", revokedAt: synced.revokedAt });
+    expect(codeOf(NOW)).toMatchObject({ code: "credential_revoked", revokedAt: synced.revokedAt });
+    expect(codeOf(2_000_000_900n, { ...synced, revokedAt: LIVE })).toMatchObject({ code: "as_of_in_future" });
+    expect(codeOf(synced.issuedAt, { ...synced, revokedAt: synced.issuedAt })).toMatchObject({ code: "credential_revoked" });
+  });
+
+  it("checks every credential before the first proof", async () => {
+    const prover = new CapturingProver();
+    const live = credential({ revokedAt: LIVE });
+    for (const args of [{ asOf: NOW, credentials: [live, credential()] }, { asOf: synced.revokedAt, credentials: [live, credential()] }]) {
+      await expect(createNonRevocationPresentation(prover, poseidon, { nonce: "1", ...args })).rejects.toMatchObject({
+        code: "credential_revoked",
+        revokedAt: synced.revokedAt,
+      });
+    }
+    expect(prover.inputs).toEqual([]);
+  });
+
+  it("puts asOf and the dates in the witness input, with asOf as the last public signal", async () => {
+    const prover = new CapturingProver();
+    await createNonRevocationPresentation(prover, poseidon, { nonce: "1", asOf, credentials: [credential()] });
+    expect(prover.inputs[0]).toMatchObject({ asOf, issuedAt: synced.issuedAt, revokedAt: synced.revokedAt });
+    expect(publicSignalsOf(prover.inputs[0])).toHaveLength(7);
+    expect(publicSignalsOf(prover.inputs[0])[6]).toBe(asOf.toString());
+  });
+
+  it("writes a revoked entry only for the credential that allows it, and only on a request for now", async () => {
+    const prover = new CapturingProver();
+    const only = await createNonRevocationPresentation(prover, poseidon, {
+      nonce: vectors.presentation.nonce,
+      asOf: NOW,
+      tagSalt: BigInt(vectors.datedPresentation.tagSalt),
+      credentials: [credential({ allowRevoked: true })],
+    });
+    expect(prover.inputs).toEqual([]);
+    expect(only.wire).toEqual({
+      v: 2,
+      tagSalt: vectors.datedPresentation.tagSalt,
+      presentationTag: vectors.datedPresentation.presentationTag,
+      entries: vectors.wireCases.revoked.object.entries,
+    });
+    const live = credential({ revokedAt: LIVE, allowRevoked: true });
+    const mixed = await createNonRevocationPresentation(prover, poseidon, { nonce: "1", asOf: NOW, credentials: [live, credential({ allowRevoked: true })] });
+    expect(mixed.wire.entries.map((e) => "revoked" in e)).toEqual([false, true]);
+    await expect(
+      createNonRevocationPresentation(prover, poseidon, { nonce: "1", asOf: NOW, credentials: [credential({ allowRevoked: true }), credential()] }),
+    ).rejects.toMatchObject({ code: "credential_revoked" });
+    await expect(
+      createNonRevocationPresentation(prover, poseidon, { nonce: "1", asOf: synced.revokedAt, credentials: [credential({ allowRevoked: true })] }),
+    ).rejects.toMatchObject({ code: "credential_revoked" });
+  });
+});
+
 describe("VER-002 reason mapping", () => {
   const wire = vectors.presentation.wire;
 
   it("accepts the vector presentation and passes the verifier's own digest at the head block", async () => {
     const reader = new MockVerifierReader();
     const { proofRequest, presentation } = presentationFor(wire.encoded);
-    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW })).toEqual({
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010 })).toEqual({
       ok: true,
       checked: [CRED_DEF_ID],
     });
     expect(reader.calls[0].revealDigest.toString()).toBe(vectors.presentation.revealDigest);
     expect(reader.calls[0].proof).toEqual(wire.object.entries[0].proof);
+    expect(reader.asOfs).toEqual([]);
+  });
+
+  it("checks a dated request with verifyNonRevocationAt and the date of the request, never as a check for now", async () => {
+    const dated = vectors.datedPresentation;
+    const reader = new MockVerifierReader();
+    const { proofRequest, presentation } = presentationFor(dated.wire.encoded, dated);
+    const verify = (): ReturnType<typeof verifyNonRevocationPresentation> =>
+      verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010, staleRetryMs: 0 });
+    expect(await verify()).toEqual({ ok: true, checked: [CRED_DEF_ID] });
+    expect(reader.asOfs).toEqual([BigInt(dated.asOf)]);
+    proofRequest.requested_attributes.kanon_nonrev.name = "kanon_nonrev_at:2000000651";
+    expect(await verify()).toMatchObject({ ok: false, reason: "kanon_rev_invalid" });
+    proofRequest.requested_attributes.kanon_nonrev.name = "kanon_nonrev";
+    expect(await verify()).toMatchObject({ ok: false, reason: "kanon_rev_invalid" });
+    expect(reader.asOfs).toHaveLength(2);
+    reader.result = "INVALID_AS_OF";
+    proofRequest.requested_attributes.kanon_nonrev.name = `kanon_nonrev_at:${dated.asOf}`;
+    expect(await verify()).toMatchObject({ ok: false, reason: "kanon_rev_as_of" });
+  });
+
+  it("a dated request with no revocable did:kanon credential is kanon_rev_missing", async () => {
+    const dated = vectors.datedPresentation;
+    const reader = new MockVerifierReader();
+    reader.revRegId = null;
+    const { proofRequest, presentation } = presentationFor("none", dated);
+    const missing = { ok: false, reason: "kanon_rev_missing", credDefId: "-" };
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010 })).toMatchObject(missing);
+    presentation.identifiers = [{ schema_id: "s", cred_def_id: "did:indy:sovrin:abc/anoncreds/v0/CLAIM_DEF/1/t" }];
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010 })).toMatchObject(missing);
+  });
+
+  it("a revoked entry is kanon_revoked on a request for now with no registry call, and kanon_rev_missing on a dated one", async () => {
+    const { encoded } = vectors.wireCases.revoked;
+    for (const [pr, reason] of [
+      [vectors.presentation, "kanon_revoked"],
+      [vectors.datedPresentation, "kanon_rev_missing"],
+    ] as const) {
+      const reader = new MockVerifierReader();
+      const { proofRequest, presentation } = presentationFor(encoded, pr);
+      expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010 })).toMatchObject({
+        ok: false,
+        reason,
+        credDefId: CRED_DEF_ID,
+        revoked: [CRED_DEF_ID],
+      });
+      expect(reader.calls).toEqual([]);
+    }
+  });
+
+  it("kanon_revoked is the reason only when every other entry passed, and the revoked cred def is listed either way", async () => {
+    const [proofEntry] = wire.object.entries;
+    const value = encodeNonRevocationWire({
+      v: 2,
+      tagSalt: wire.object.tagSalt,
+      presentationTag: wire.object.presentationTag,
+      entries: [
+        { credDefId: CRED_DEF_ID, referents: ["pred2_referent"], revoked: true },
+        { ...proofEntry, referents: ["attr1_referent", "attr2_referent", "pred1_referent"] },
+      ],
+    });
+    const outcome = async (result: VerifyResultName): Promise<unknown> => {
+      const reader = new MockVerifierReader();
+      reader.result = result;
+      const { proofRequest, presentation } = presentationFor(value);
+      presentation.identifiers.unshift({ schema_id: vectors.ids.schemaId, cred_def_id: CRED_DEF_ID });
+      const requested = presentation.requested_proof;
+      for (const item of [requested.revealed_attrs!.attr1_referent, requested.revealed_attr_groups!.attr2_referent, requested.predicates!.pred1_referent]) {
+        item.sub_proof_index = 1;
+      }
+      return verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010, staleRetryMs: 0 });
+    };
+    expect(await outcome("OK")).toMatchObject({ ok: false, reason: "kanon_revoked", revoked: [CRED_DEF_ID] });
+    expect(await outcome("PROOF_INVALID")).toMatchObject({ ok: false, reason: "kanon_rev_invalid", revoked: [CRED_DEF_ID] });
+    expect(await outcome("ROOT_NOT_ACCEPTED")).toMatchObject({ ok: false, reason: "kanon_rev_stale", revoked: [CRED_DEF_ID] });
+  });
+
+  it("a malformed kanon_nonrev in our own request is kanon_rev_request, with or without a revocable credential", async () => {
+    const reader = new MockVerifierReader();
+    const { proofRequest, presentation } = presentationFor(wire.encoded);
+    proofRequest.requested_attributes.kanon_nonrev.name = "kanon_nonrev_at:0";
+    const options = { nowSeconds: AT_1010 };
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, options)).toMatchObject({
+      reason: "kanon_rev_request",
+      credDefId: CRED_DEF_ID,
+    });
+    reader.revRegId = null;
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, options)).toMatchObject({
+      reason: "kanon_rev_request",
+      credDefId: "-",
+    });
+  });
+
+  it("a past non_revoked is kanon_rev_past_date when the caller says when it asked", async () => {
+    const { proofRequest, presentation } = presentationFor(wire.encoded);
+    const request = { ...proofRequest, non_revoked: { to: 900 } };
+    const run = (requestedAt: number): ReturnType<typeof verifyNonRevocationPresentation> =>
+      verifyNonRevocationPresentation(new MockVerifierReader(), poseidon, request, presentation, { nowSeconds: AT_1010, requestedAt });
+    expect(await run(961)).toMatchObject({ ok: false, reason: "kanon_rev_past_date", credDefId: CRED_DEF_ID });
+    expect(await run(960)).toEqual({ ok: true, checked: [CRED_DEF_ID] });
   });
 
   it("skips non revocable and non Kanon cred defs", async () => {
     const reader = new MockVerifierReader();
     reader.revRegId = null;
     const { proofRequest, presentation } = presentationFor(undefined);
-    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW })).toEqual({
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010 })).toEqual({
       ok: true,
       checked: [],
     });
@@ -323,7 +655,7 @@ describe("VER-002 reason mapping", () => {
     const reader = new MockVerifierReader();
     const x = presentationFor(kanonNonrev ?? undefined);
     mutate(x, reader);
-    const r = await verifyNonRevocationPresentation(reader, poseidon, x.proofRequest, x.presentation, { nowSeconds: NOW, staleRetryMs: 0 });
+    const r = await verifyNonRevocationPresentation(reader, poseidon, x.proofRequest, x.presentation, { nowSeconds: AT_1010, staleRetryMs: 0 });
     return r.ok ? "ok" : r.reason;
   }
 
@@ -338,12 +670,12 @@ describe("VER-002 reason mapping", () => {
       await reasonOf((x) => {
         (x.proofRequest.requested_attributes.kanon_nonrev as Record<string, unknown>).restrictions = [{ cred_def_id: "x" }];
       }),
-    ).toBe("kanon_rev_missing");
-    const noEntry = encodeNonRevocationWire({ ...wire.object, v: 1, entries: [{ ...wire.object.entries[0], referents: ["attr1_referent"] }] });
+    ).toBe("kanon_rev_request");
+    const noEntry = encodeNonRevocationWire({ ...wire.object, v: 2, entries: [{ ...wire.object.entries[0], referents: ["attr1_referent"] }] });
     expect(await reasonOf(() => undefined, noEntry)).toBe("kanon_rev_missing");
-    const twice = encodeNonRevocationWire({ ...wire.object, v: 1, entries: [wire.object.entries[0], wire.object.entries[0]] });
+    const twice = encodeNonRevocationWire({ ...wire.object, v: 2, entries: [wire.object.entries[0], wire.object.entries[0]] });
     expect(await reasonOf(() => undefined, twice)).toBe("kanon_rev_missing");
-    const otherCredDef = encodeNonRevocationWire({ ...wire.object, v: 1, entries: [{ ...wire.object.entries[0], credDefId: vectors.ids.credDefId.replace("62c1", "72c1") }] });
+    const otherCredDef = encodeNonRevocationWire({ ...wire.object, v: 2, entries: [{ ...wire.object.entries[0], credDefId: vectors.ids.credDefId.replace("62c1", "72c1") }] });
     expect(await reasonOf(() => undefined, otherCredDef)).toBe("kanon_rev_missing");
     expect(await reasonOf(() => undefined, "garbage")).toBe("kanon_rev_missing");
   });
@@ -411,7 +743,7 @@ describe("VER-002 reason mapping", () => {
     reader.getRevocationOf = async (_id, at) => (seen.push(at), { status: "APPROVED", revRegId: vectors.ids.revRegDefId });
     reader.getCredDefAttrNames = async (_id, at) => (seen.push(at), [...ATTR_NAMES]);
     const { proofRequest, presentation } = presentationFor(wire.encoded);
-    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW, head })).toEqual({
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010, head })).toEqual({
       ok: true,
       checked: [CRED_DEF_ID],
     });
@@ -423,7 +755,7 @@ describe("VER-002 reason mapping", () => {
     const reader = new MockVerifierReader();
     const { proofRequest, presentation } = presentationFor(wire.encoded);
     const head: BlockHead = { number: 77, timestamp: 1_010 - 31, endpoint: 0 };
-    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW, head })).toMatchObject({
+    expect(await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010, head })).toMatchObject({
       ok: false,
       reason: "kanon_rev_rpc",
     });
@@ -442,7 +774,7 @@ describe("VER-002 reason mapping", () => {
       const reader = new MockVerifierReader();
       reader.result = "OK";
       const value = encodeNonRevocationWire({
-        v: 1,
+        v: 2,
         tagSalt: "5",
         presentationTag: "7",
         entries: [{ credDefId: CRED_DEF_ID, referents, root: "9", proof: ["1", "2", "3", "4", "5", "6", "7", "8"] }],
@@ -455,7 +787,7 @@ describe("VER-002 reason mapping", () => {
           requested_proof: { revealed_attrs: { x: reveal }, predicates: { x: { sub_proof_index: 0 } }, self_attested_attrs: { kanon_nonrev: value } },
           identifiers: [{ schema_id: vectors.ids.schemaId, cred_def_id: CRED_DEF_ID }],
         },
-        { nowSeconds: NOW, staleRetryMs: 0 },
+        { nowSeconds: AT_1010, staleRetryMs: 0 },
       );
       return r.ok ? "ok" : r.reason;
     };
@@ -472,6 +804,7 @@ describe("VER-002 reason mapping", () => {
     >[0];
     const out = await createNonRevocationPresentation(fakeProver, poseidon, {
       nonce: vectors.presentation.nonce,
+      asOf: NOW,
       credentials: [
         {
           credDefId: CRED_DEF_ID,
@@ -480,6 +813,9 @@ describe("VER-002 reason mapping", () => {
           secret: { lsLo: BigInt(holder.lsLo), lsHi: BigInt(holder.lsHi), blind: BigInt(holder.blind) },
           leafIndex: 5,
           root: BigInt(vectors.tree.final.root),
+          issuedAt: 1n,
+          revokedAt: LIVE,
+          blockTimestamp: 2,
           path: (vectors.tree.final.livePaths.find((p) => p.index === 5)?.pathElements ?? []).map(BigInt),
           referents: ["x", "a", "x"],
           revealed: ["degree"],
@@ -517,15 +853,20 @@ describe("VER-002 reason mapping", () => {
       this.blockTags.push(blockTag);
       return this.results[blockTag] ?? "PROOF_INVALID";
     }
+
+    override verifyNonRevocationAt(credDefId: string, _asOf: bigint, p: NonRevocationProofInput, at?: ReadAt): Promise<VerifyResultName> {
+      return this.verifyNonRevocation(credDefId, p, at);
+    }
   }
 
   async function lagging(
     reader: LaggingReader,
     staleRetryMs = 2_000,
     options: Ver002Options = {},
+    pr: typeof vectors.presentation = vectors.presentation,
   ): Promise<Awaited<ReturnType<typeof verifyNonRevocationPresentation>>> {
-    const { proofRequest, presentation } = presentationFor(wire.encoded);
-    return verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW, staleRetryMs, ...options });
+    const { proofRequest, presentation } = presentationFor(pr.wire.encoded, pr);
+    return verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010, staleRetryMs, ...options });
   }
 
   describe("VER-004: a stale retry with a VER-001 head re-runs VER-001 at the newer block", () => {
@@ -594,6 +935,18 @@ describe("VER-002 reason mapping", () => {
     expect(reader.blockTags).toEqual([100, 101]);
   });
 
+  it("INVALID_AS_OF at a lagging head is checked once more at the next head", async () => {
+    const heads = (): BlockHead[] => [
+      { number: 100, timestamp: 1_000 },
+      { number: 101, timestamp: 1_005 },
+    ];
+    const passes = new LaggingReader(heads(), { 100: "INVALID_AS_OF", 101: "OK" });
+    expect(await lagging(passes, 2_000, {}, vectors.datedPresentation)).toEqual({ ok: true, checked: [CRED_DEF_ID] });
+    expect(passes.blockTags).toEqual([100, 101]);
+    const fails = new LaggingReader(heads(), { 100: "INVALID_AS_OF", 101: "INVALID_AS_OF" });
+    expect(await lagging(fails, 300, {}, vectors.datedPresentation)).toMatchObject({ ok: false, reason: "kanon_rev_as_of" });
+  });
+
   it("F7: still ROOT_NOT_ACCEPTED at the newer head is kanon_rev_stale, and a head that never moves gives up", async () => {
     const both = new LaggingReader(
       [
@@ -644,7 +997,7 @@ describe("VER-002 reason mapping", () => {
       const reader = new MockVerifierReader();
       const x = presentationFor(undefined);
       x.presentation.identifiers = [{ schema_id: "s", cred_def_id: id }];
-      expect(await verifyNonRevocationPresentation(reader, poseidon, x.proofRequest, x.presentation, { nowSeconds: NOW })).toMatchObject({
+      expect(await verifyNonRevocationPresentation(reader, poseidon, x.proofRequest, x.presentation, { nowSeconds: AT_1010 })).toMatchObject({
         ok: false,
         reason: "kanon_rev_unbindable",
         credDefId: id,
@@ -659,7 +1012,7 @@ describe("VER-002 reason mapping", () => {
       };
       const x = presentationFor(undefined);
       x.presentation.identifiers = [{ schema_id: "s", cred_def_id: id }];
-      expect(await verifyNonRevocationPresentation(reader, poseidon, x.proofRequest, x.presentation, { nowSeconds: NOW })).toEqual({ ok: true, checked: [] });
+      expect(await verifyNonRevocationPresentation(reader, poseidon, x.proofRequest, x.presentation, { nowSeconds: AT_1010 })).toEqual({ ok: true, checked: [] });
       expect(reads).toBe(0);
     }
   });
@@ -734,6 +1087,17 @@ describe("issuer queue", () => {
     await expect(p).rejects.toMatchObject({ code: "credDefNotApproved" });
   });
 
+  it("inserts at most 128 leaves per call", async () => {
+    const w = new MockWriter();
+    const issuer = new KanonRevocationIssuer(w, CRED_DEF_ID);
+    const pending = Array.from({ length: 130 }, (_, i) => issuer.enqueue(BigInt(i + 1)));
+    await issuer.flush();
+    await Promise.all(pending);
+    expect(w.batches.map((b) => b.length)).toEqual([MAX_INSERT, 2]);
+    expect(MAX_INSERT).toBe(vectors.constants.maxInsert);
+    expect(() => new KanonRevocationIssuer(w, CRED_DEF_ID, { maxBatch: 129 })).toThrow(/1..128/);
+  });
+
   it("revokes in chunks of MAX_REVOKE without duplicates", async () => {
     const w = new MockWriter();
     const issuer = new KanonRevocationIssuer(w, CRED_DEF_ID);
@@ -758,10 +1122,6 @@ describe("holder activation and sync", () => {
       return from <= this.logBlock && this.logBlock <= to ? [{ index: 5, leaf, blockNumber: this.logBlock, txHash: "0x" }] : [];
     }
 
-    async getRevocationLeaf(): Promise<bigint> {
-      return this.chunk.leaves[5];
-    }
-
     async getRevocationRegistryState(): Promise<{
       exists: boolean;
       circuit: number;
@@ -772,7 +1132,7 @@ describe("holder activation and sync", () => {
       createdAt: number;
       root: bigint;
     }> {
-      return { exists: true, circuit: 1, nextIndex: 6, revokedCount: 2, revEpoch: this.chunk.revEpoch, revEpochStartedAt: 0, createdAt: 0, root: this.chunk.root };
+      return { exists: true, circuit: 2, nextIndex: 6, revokedCount: 2, revEpoch: this.chunk.revEpoch, revEpochStartedAt: 0, createdAt: 0, root: this.chunk.root };
     }
 
     async getRevocationChunk(): Promise<RevocationChunk> {
@@ -780,7 +1140,7 @@ describe("holder activation and sync", () => {
     }
   }
 
-  it("scans LeafInserted in 5000 block pages and checks leafAt", async () => {
+  it("scans LeafInserted in 5000 block pages and checks the chunk slot", async () => {
     const r = new MockHolderReader();
     expect(await findLeafIndex(r, { credDefId: CRED_DEF_ID, leaf, startBlock: 0 })).toEqual({ index: 5, blockNumber: 11_000 });
     expect(r.pages).toEqual([
@@ -795,13 +1155,20 @@ describe("holder activation and sync", () => {
     await expect(findLeafIndex(r, { credDefId: CRED_DEF_ID, leaf, startBlock: 0 })).rejects.toMatchObject({ code: "leafMismatch" });
   });
 
-  it("syncs the path at one block and reports a zero leaf as revoked", async () => {
+  it("syncs the path and dates at one block, and a revoked slot keeps its leaf and path", async () => {
     const r = new MockHolderReader();
     const synced = await syncCredential(r, poseidon, { credDefId: CRED_DEF_ID, leafIndex: 5, leaf });
-    expect(synced.revoked).toBe(false);
+    expect(synced).toMatchObject({ revoked: false, issuedAt: 2_000_000_800n, revokedAt: LIVE });
+    expect(synced.blockTimestamp).toBeGreaterThan(0);
     expect(synced.path.map(String)).toEqual(vectors.tree.final.livePaths.find((p) => p.index === 5)?.pathElements);
     const revoked = await syncCredential(r, poseidon, { credDefId: CRED_DEF_ID, leafIndex: 1, leaf: BigInt(vectors.holders[1].leaf) });
-    expect(revoked.revoked).toBe(true);
+    expect(revoked).toMatchObject({ revoked: true, issuedAt: 2_000_000_200n, revokedAt: 2_000_000_700n });
+    expect(revoked.path.map(String)).toEqual(vectors.tree.final.revokedPaths[0].pathElements);
+    r.chunk.leaves[4] = 0n;
+    await expect(syncCredential(r, poseidon, { credDefId: CRED_DEF_ID, leafIndex: 4, leaf: BigInt(vectors.holders[4].leaf) })).rejects.toMatchObject({
+      code: "leafMismatch",
+    });
+    r.chunk = finalChunk();
     const realState = r.getRevocationRegistryState.bind(r);
     r.getRevocationRegistryState = async () => ({ ...(await realState()), revEpoch: 99 });
     await expect(syncCredential(r, poseidon, { credDefId: CRED_DEF_ID, leafIndex: 5, leaf })).rejects.toMatchObject({
@@ -825,10 +1192,9 @@ describe("holder sync head lag (F32)", () => {
       reads: 0,
       getLatestBlock: async (): Promise<BlockHead> => ({ number: 42, timestamp: headTimestamp }),
       findLeafInserted: async (): Promise<LeafInsertedLog[]> => [],
-      getRevocationLeaf: async (): Promise<bigint> => chunk.leaves[5],
       getRevocationRegistryState: async () => {
         r.reads++;
-        return { exists: true, circuit: 1, nextIndex: 6, revokedCount: 2, revEpoch: chunk.revEpoch, revEpochStartedAt: 0, createdAt: 0, root: chunk.root };
+        return { exists: true, circuit: 2, nextIndex: 6, revokedCount: 2, revEpoch: chunk.revEpoch, revEpochStartedAt: 0, createdAt: 0, root: chunk.root };
       },
       getRevocationChunk: async (): Promise<RevocationChunk> => {
         r.reads++;
@@ -867,6 +1233,14 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
 
   let circuit: KanonPinnedCircuit;
 
+  const snarkOf = (p: string[]): unknown => ({
+    pi_a: [p[0], p[1], "1"],
+    pi_b: [[p[3], p[2]], [p[5], p[4]], ["1", "0"]],
+    pi_c: [p[6], p[7], "1"],
+    protocol: "groth16",
+    curve: "bn128",
+  });
+
   beforeAll(async () => {
     const manifest = JSON.parse(readFileSync(MANIFEST_FILE, "utf8")) as { vkeyHash: string; files: { vkey: string } };
     circuit = pinnedCircuit(manifest.vkeyHash);
@@ -884,7 +1258,8 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
 
   function credentialFor(h: typeof holderA, leafIndex: number, secret: typeof holderA = h): Parameters<typeof createNonRevocationPresentation>[2]["credentials"][number] {
     const st = subProofStatement(pr.proofRequest, pr.requestedProof, 0);
-    const path = vectors.tree.final.livePaths.find((p) => p.index === leafIndex)?.pathElements ?? [];
+    const entry = [...vectors.tree.final.livePaths, ...vectors.tree.final.revokedPaths].find((p) => p.index === leafIndex);
+    if (entry === undefined) throw new Error(`no vector path for leaf ${leafIndex}`);
     return {
       credDefId: CRED_DEF_ID,
       attrNames: ATTR_NAMES,
@@ -892,7 +1267,10 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
       secret: { lsLo: BigInt(secret.lsLo), lsHi: BigInt(secret.lsHi), blind: BigInt(secret.blind) },
       leafIndex,
       root: BigInt(vectors.tree.final.root),
-      path: path.map(BigInt),
+      path: entry.pathElements.map(BigInt),
+      issuedAt: BigInt(entry.issuedAt),
+      revokedAt: BigInt(entry.revokedAt),
+      blockTimestamp: 2_000_000_900,
       referents: st.referents,
       revealed: st.revealed.map((r) => r.name),
       predicates: st.predicates,
@@ -903,6 +1281,7 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
     expect(vectors.devProof.vkeyHash).toBe(prover.circuit.vkeyHash);
     const out = await createNonRevocationPresentation(prover, poseidon, {
       nonce: pr.nonce,
+      asOf: NOW,
       tagSalt: BigInt(pr.tagSalt),
       credentials: [credentialFor(holderB, 5)],
     });
@@ -910,9 +1289,9 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
     expect(out.wire.entries[0].referents).toEqual(pr.wire.object.entries[0].referents);
     const reader = new MockVerifierReader();
     const { proofRequest, presentation } = presentationFor(out.encoded);
-    expect((await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: NOW })).ok).toBe(true);
-    const proof = out.wire.entries[0].proof;
-    const snark = { pi_a: [proof[0], proof[1], "1"], pi_b: [[proof[3], proof[2]], [proof[5], proof[4]], ["1", "0"]], pi_c: [proof[6], proof[7], "1"], protocol: "groth16", curve: "bn128" };
+    expect((await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010 })).ok).toBe(true);
+    const proof = proofOf(out);
+    const snark = snarkOf(proof);
     expect(await groth16.verify(vkey, vectors.devProof.publicSignals, snark)).toBe(true);
     const otherDigest = [...vectors.devProof.publicSignals];
     otherDigest[3] = (BigInt(otherDigest[3]) + 1n).toString();
@@ -923,13 +1302,14 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
     await expect(
       createNonRevocationPresentation(prover, poseidon, {
         nonce: pr.nonce,
+        asOf: NOW,
         credentials: [credentialFor(holderB, 5, holderA)],
       }),
     ).rejects.toMatchObject({ code: "witnessFailed" });
   });
 
   it("binding attack: B's SNARK does not fit a CL statement with different revealed values", async () => {
-    const out = await createNonRevocationPresentation(prover, poseidon, { nonce: pr.nonce, credentials: [credentialFor(holderB, 5)] });
+    const out = await createNonRevocationPresentation(prover, poseidon, { nonce: pr.nonce, asOf: NOW, credentials: [credentialFor(holderB, 5)] });
     const st = subProofStatement(pr.proofRequest, pr.requestedProof, 0);
     const slots = attributeSlots(ATTR_NAMES);
     const aliceRevealed = st.revealed.map((r) => ({ name: r.name, encoded: encodedOf(holderA)[r.name] }));
@@ -941,23 +1321,48 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
       poseidon.revealDigest(s.maskNum, s.masked, s.triples).toString(),
       out.wire.presentationTag,
       out.wire.tagSalt,
+      pr.asOf,
     ];
-    const p = out.wire.entries[0].proof;
-    const snark = { pi_a: [p[0], p[1], "1"], pi_b: [[p[3], p[2]], [p[5], p[4]], ["1", "0"]], pi_c: [p[6], p[7], "1"], protocol: "groth16", curve: "bn128" };
+    const p = proofOf(out);
+    const snark = snarkOf(p);
     expect(await groth16.verify(vkey, pub, snark)).toBe(false);
     pub[3] = pr.revealDigest;
     expect(await groth16.verify(vkey, pub, snark)).toBe(true);
   });
 
-  it("a revoked leaf cannot be proven against the current root", async () => {
-    const h = vectors.holders[1];
-    const chunk = finalChunk();
-    await expect(
-      createNonRevocationPresentation(prover, poseidon, {
-        nonce: pr.nonce,
-        credentials: [{ ...credentialFor(h, 5), leafIndex: 1, path: pathFromChunk(poseidon, 1, chunk) }],
-      }),
-    ).rejects.toMatchObject({ code: "witnessFailed" });
+  it("proves a revoked credential for a date before its revoke, with the vector public signals", async () => {
+    const dated = vectors.datedPresentation;
+    const out = await createNonRevocationPresentation(prover, poseidon, {
+      nonce: dated.nonce,
+      asOf: BigInt(dated.asOf),
+      tagSalt: BigInt(dated.tagSalt),
+      credentials: [credentialFor(vectors.holders[1], 1)],
+    });
+    expect(await groth16.verify(vkey, vectors.datedDevProof.publicSignals, snarkOf(proofOf(out)))).toBe(true);
+    const reader = new MockVerifierReader();
+    const { proofRequest, presentation } = presentationFor(out.encoded, dated);
+    expect((await verifyNonRevocationPresentation(reader, poseidon, proofRequest, presentation, { nowSeconds: AT_1010 })).ok).toBe(true);
+  });
+
+  it("the circuit itself refuses a revoked entry for now and a moment before the issue or at the revoke", async () => {
+    let input: KanonCircuitInput | undefined;
+    const capture: KanonProver = {
+      prove: async (i) => {
+        input = i;
+        return { proof: ["1", "2", "3", "4", "5", "6", "7", "8"], publicSignals: [] };
+      },
+    };
+    await createNonRevocationPresentation(capture, poseidon, {
+      nonce: pr.nonce,
+      asOf: BigInt(vectors.datedPresentation.asOf),
+      credentials: [credentialFor(vectors.holders[1], 1)],
+    });
+    for (const asOf of [NOW, 2_000_000_199n, 2_000_000_700n]) {
+      await expect(prover.prove({ ...(input as KanonCircuitInput), asOf }), String(asOf)).rejects.toMatchObject({ code: "witnessFailed" });
+    }
+    for (const asOf of [2_000_000_200n, 2_000_000_699n]) {
+      expect((await prover.prove({ ...(input as KanonCircuitInput), asOf })).publicSignals[6]).toBe(asOf.toString());
+    }
   });
 
   it("refuses artifacts whose sha256 differs from the pinned circuit", async () => {
@@ -972,7 +1377,7 @@ describe.skipIf(!HAVE_ARTIFACTS)("snarkjs prover with the dev zkey", () => {
     const hostileManifest = { ...circuit, zkeySha256: sha256(evil).slice(2) };
     const hostile = new SnarkjsKanonProver({ circuit: hostileManifest, load: async (a) => (a === "zkey" ? evil : wasm) });
     await expect(
-      createNonRevocationPresentation(hostile, poseidon, { nonce: pr.nonce, credentials: [credentialFor(holderB, 5)] }),
+      createNonRevocationPresentation(hostile, poseidon, { nonce: pr.nonce, asOf: NOW, credentials: [credentialFor(holderB, 5)] }),
     ).rejects.toMatchObject({ code: "proofInvalid" });
     expect(() => assertCircuitMatchesVerifier(hostileManifest, circuit.vkeyHash)).toThrow(/not the pinned one/);
   });

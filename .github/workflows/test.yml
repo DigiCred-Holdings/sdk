@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: didkanon/contracts
-          ref: e2f295116e13643723a489fc55b6c0043990f2de # didkanon/contracts#2
+          ref: f2b7681ffbbaf68cbc67fef048f0dba6aa057953 # didkanon/contracts#2
           path: contracts
       - uses: actions/setup-node@v4
         with:
